@@ -34,8 +34,11 @@
     Say "Downloading the app"
     New-Item -ItemType Directory -Force $Dir | Out-Null
     $script = Join-Path $Dir "ani_gui.py"
-    if ($env:ANI_GUI_SRC) { Copy-Item $env:ANI_GUI_SRC $script -Force }
-    else { Invoke-WebRequest "https://raw.githubusercontent.com/$Repo/$Branch/ani_gui.py" -OutFile $script -UseBasicParsing }
+    $ico = Join-Path $Dir "ani.ico"
+    if ($env:ANI_GUI_SRC) { Copy-Item $env:ANI_GUI_SRC $script -Force; Copy-Item (Join-Path (Split-Path $env:ANI_GUI_SRC) "ani.ico") $ico -Force }
+    else {
+        foreach ($f in @($script, $ico)) { Invoke-WebRequest "https://raw.githubusercontent.com/$Repo/$Branch/$(Split-Path $f -Leaf)" -OutFile $f -UseBasicParsing }
+    }
 
     # 4. shortcuts without a console window
     $py = (python -c "import sys;print(sys.executable)").Trim()
@@ -48,6 +51,7 @@
             $s.TargetPath = $pyw
             $s.Arguments = "`"$script`""
             $s.WorkingDirectory = $Dir
+            $s.IconLocation = $ico
             $s.Save()
         }
     }

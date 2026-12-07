@@ -273,6 +273,10 @@ class App(tk.Tk):
         self.title("Ani")
         self.geometry("1320x800")
         self.minsize(980, 620)
+        try:
+            self.iconbitmap(str(Path(__file__).with_name("ani.ico")))
+        except tk.TclError:
+            pass  # icon file missing: keep the default feather
         self.configure(bg=BG)
         self._chrome()
         self.imgs, self.pils, self.cards, self.items, self.sel, self.gen, self.status = [], [], [], [], None, 0, None
@@ -546,6 +550,7 @@ if __name__ == "__main__":
         raise SystemExit("ani-cli not found on PATH")
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(1)  # crisp text on high-DPI screens
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("JanGHub.Ani")  # own taskbar icon, not python's
     except Exception:
         pass
     App().mainloop()
