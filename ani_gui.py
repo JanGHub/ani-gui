@@ -1,7 +1,7 @@
 """ani_gui: desktop window for ani-cli. Search/trending via AniList, play/download/continue via ani-cli + mpv.
 Remembers last episode + watched episodes in ani_gui_history.json.
 Run: python ani_gui.py   (needs ani-cli, Git for Windows, Pillow)"""
-import ctypes, io, json, os, queue, re, shutil, subprocess, textwrap, threading, time, tkinter as tk, urllib.request
+import ctypes, io, json, os, queue, re, shutil, subprocess, tempfile, textwrap, threading, time, tkinter as tk, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tkinter import ttk
@@ -86,23 +86,36 @@ def cover(m):
     return img.resize((W, H), Image.LANCZOS)
 
 
-def run_ani(args, console=False, done=None):
-    # shortcut: -S 1 plays ani-cli's first hit for the romaji title, may be a sibling season; upgrade = pick from ani-cli's own list.
-    cmd = [BASH, SCRIPT, *args]
-    if console:  # interactive or long-running (continue, download): give it a real console
-        subprocess.Popen(cmd, creationflags=subprocess.CREATE_NEW_CONSOLE, env=ENV)
-        return
+def run_ani(args):
+    """Download / ani-cli's own menu: these need a visible console."""
+    subprocess.Popen([BASH, SCRIPT, *args], creationflags=subprocess.CREATE_NEW_CONSOLE, env=ENV)
 
-    def work():
-        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                             creationflags=subprocess.CREATE_NO_WINDOW, text=True, encoding="utf-8", errors="replace", env=ENV)
-        out = p.communicate()[0]
-        lines = [l.strip() for l in out.splitlines() if l.strip() and not l.startswith("AV:")]
-        pct = [int(x) for x in re.findall(r"\((\d+)%\)", out)]  # last mpv progress line, e.g. "(87%)"
-        if done and p.returncode == 0 and pct and pct[-1] >= WATCHED_PCT:
-            Q.put(("watched", None, done))
-        Q.put(("status", None, ("Finished" if p.returncode == 0 else "Failed: " + " | ".join(lines[-3:]))))
-    threading.Thread(target=work, daemon=True).start()
+
+# Playing takes two steps: ani-cli looks the stream up (~6 s, the slow part), then mpv opens it (~1 s). The window does the
+# lookup ahead of time (App._prefetch), so Play only has to start mpv. For the lookup, ani-cli runs this script in place of
+# mpv: it receives the final player arguments (referrer, subtitles, link) and prints them instead of playing.
+CAPTURE = Path(tempfile.gettempdir()) / "ani_gui_mpv_capture.sh"  # the name must contain "mpv" so ani-cli treats it as mpv
+CAPTURE_SRC = b'#!/usr/bin/env bash\necho "@@ANIARGS@@"\nfor a in "$@"; do echo "$a"; done\n'
+MPV = shutil.which("mpv") or "mpv"
+READY_TTL = 600  # seconds a looked-up stream link is trusted before it is looked up again
+
+
+def resolve(title, ep, dub):
+    """-> the mpv arguments for an episode without playing it. Raises RuntimeError with ani-cli's message on failure."""
+    if not CAPTURE.exists():
+        CAPTURE.write_bytes(CAPTURE_SRC)
+    env = {**ENV, "ANI_CLI_PLAYER": "/tmp/" + CAPTURE.name, "ANI_CLI_NO_DETACH": "1", "ANI_CLI_EXIT_AFTER_PLAY": "1",
+           "ANI_CLI_LOG": "0", "ANI_CLI_HIST_DIR": "/tmp/ani_gui_hist"}  # own history dir: a lookup is not a watch
+    # shortcut: -S 1 uses ani-cli's first search hit for the romaji title, may be a sibling season; upgrade = pick from ani-cli's own list.
+    p = subprocess.run([BASH, SCRIPT, "-S", "1", "-e", str(ep), *(["--dub"] if dub else []), title], capture_output=True,
+                       text=True, stdin=subprocess.DEVNULL, env=env, creationflags=subprocess.CREATE_NO_WINDOW,
+                       encoding="utf-8", errors="replace", timeout=120)
+    _, found, tail = p.stdout.partition("@@ANIARGS@@")
+    if not found:
+        msg = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", p.stdout + p.stderr)
+        raise RuntimeError(" | ".join([l.strip() for l in msg.splitlines() if l.strip()][-3:]) or "ani-cli found no stream")
+    return [l.rstrip("\r") for l in tail.splitlines() if l.strip()]
+
 
 
 # --- drawing helpers (everything is rendered with Pillow at 3x and scaled down, so edges are smooth) ---
@@ -206,8 +219,8 @@ class SearchBar(tk.Frame):
 
 class SubDub(tk.Label):
     """Segmented SUB | DUB switch."""
-    def __init__(self, parent):
-        self.dub = False
+    def __init__(self, parent, on_change=lambda: None):
+        self.dub, self.on_change = False, on_change
         self.imgs = [ImageTk.PhotoImage(self._img(d)) for d in (False, True)]
         super().__init__(parent, image=self.imgs[0], bg=BG, bd=0, cursor="hand2")
         self.bind("<Button-1>", self.flip)
@@ -225,6 +238,7 @@ class SubDub(tk.Label):
     def flip(self, _e=None):
         self.dub = not self.dub
         self.configure(image=self.imgs[self.dub])
+        self.on_change()
 
 
 def poster_image(img, m, h, hover, marked=False):
@@ -315,6 +329,8 @@ class App(tk.Tk):
         self.hist = load_json(HIST_FILE)
         self.marks = load_json(MARK_FILE)
         self.pool = ThreadPoolExecutor(8)  # cover download + poster drawing, off the UI thread
+        self.rpool = ThreadPoolExecutor(2)  # stream lookups (heavy: many small processes), kept apart from the covers
+        self.ready, self.pending, self.cur, self._pf = {}, {}, None, None  # looked-up streams, running lookups, open panel, timer
         self.protocol("WM_DELETE_WINDOW", self._close)
         self._style()
         self._top()
@@ -326,6 +342,7 @@ class App(tk.Tk):
 
     def _close(self):
         self.pool.shutdown(wait=False, cancel_futures=True)
+        self.rpool.shutdown(wait=False, cancel_futures=True)
         self.destroy()
 
     def _chrome(self):  # dark title bar on Windows 10/11; harmless if unsupported
@@ -351,10 +368,10 @@ class App(tk.Tk):
         self.logo = ImageTk.PhotoImage(blob(44, 44, 14, grad=(ACC, ACC2)))
         tk.Label(bar, image=self.logo, bg=BG, bd=0).pack(side="left")
         tk.Label(bar, text="ani", bg=BG, fg=FG, font=("Segoe UI Semibold", 20)).pack(side="left", padx=(10, 24))
-        Pill(bar, "Continue", lambda: run_ani(["-c"], console=True)).pack(side="right")
+        Pill(bar, "Continue", self.continue_watching).pack(side="right")
         Pill(bar, "History", self.show_history).pack(side="right", padx=10)
         Pill(bar, "Bookmarks", self.show_bookmarks).pack(side="right")
-        self.sd = SubDub(bar)
+        self.sd = SubDub(bar, self._schedule_prefetch)
         self.sd.pack(side="right", padx=(0, 10))
         self.search_bar = SearchBar(bar, self.search)
         self.search_bar.pack(side="left", fill="x", expand=True, padx=(0, 16))
@@ -468,6 +485,101 @@ class App(tk.Tk):
         except queue.Empty:
             pass
         self.after(60, self._pump)
+
+    def _on_prefetch(self, data):
+        m, ep = data
+        if not m["episodes"] or ep <= m["episodes"]:
+            self._prefetch(m, ep)
+
+    def _schedule_prefetch(self):  # debounce: only look up once the user stops clicking around
+        if self._pf:
+            self.after_cancel(self._pf)
+        self._pf = self.after(700, self._do_prefetch)
+
+    def _do_prefetch(self):
+        if not self.cur:
+            return
+        m, epv = self.cur
+        try:
+            self._prefetch(m, int(epv.get()))
+        except ValueError:
+            pass
+
+    def _prefetch(self, m, ep):
+        key = (m["id"], ep, self.sd.dub)
+        hit, fut = self.ready.get(key), self.pending.get(key)
+        if (hit and time.time() - hit[0] < READY_TTL) or (fut and not fut.done()):
+            return
+
+        def job():
+            try:
+                self.ready[key] = (time.time(), resolve(m["title"]["romaji"], ep, key[2]))
+            except Exception:
+                pass  # Play will look it up again and show the error then
+        self.pending[key] = self.rpool.submit(job)
+
+    def play_ep(self, m, n):
+        key = (m["id"], n, self.sd.dub)
+
+        def get_args(fresh):
+            if not fresh:
+                hit = self.ready.get(key)
+                if hit and time.time() - hit[0] < READY_TTL:
+                    return hit[1]  # looked up ahead of time: instant
+                fut = self.pending.get(key)
+                if fut and not fut.done():
+                    Q.put(("status", None, "Finding the stream…"))
+                    fut.result()  # a lookup is already running, wait for it instead of starting a second one
+                    hit = self.ready.get(key)
+                    if hit:
+                        return hit[1]
+            Q.put(("status", None, "Finding the stream…"))
+            args = resolve(m["title"]["romaji"], n, key[2])
+            self.ready[key] = (time.time(), args)
+            return args
+
+        def work():
+            for fresh in (False, True):  # second round: the saved link had gone stale, look it up again
+                try:
+                    args = get_args(fresh)
+                except Exception as e:
+                    Q.put(("status", None, "Failed: " + str(e)))
+                    return
+                Q.put(("status", None, "Playing…"))
+                p = subprocess.Popen([MPV, "--force-window=immediate", "--ytdl=no", *args], stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                                     errors="replace", creationflags=subprocess.CREATE_NO_WINDOW)
+                nxt = threading.Timer(45, lambda: Q.put(("prefetch", None, (m, n + 1))))  # next episode looks itself up meanwhile
+                nxt.daemon = True  # must not keep Python alive after the window is closed
+                nxt.start()
+                out = p.communicate()[0]
+                pct = [int(x) for x in re.findall(r"\((\d+)%\)", out)]
+                if pct or p.returncode == 0:
+                    break
+                self.ready.pop(key, None)
+            else:
+                lines = [l.strip() for l in out.replace("\r", "\n").split("\n") if l.strip() and not l.startswith("AV:")]
+                Q.put(("status", None, "Failed: " + (" | ".join(lines[-3:]) or "mpv stopped before playing")))
+                return
+            if p.returncode == 0 and pct and pct[-1] >= WATCHED_PCT:
+                Q.put(("watched", None, (m, n)))
+            Q.put(("status", None, "Finished"))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _start_play(self, m, n):
+        self.status.configure(text="Starting…", fg=DIM)
+        hh = self.hist.setdefault(str(m["id"]), {"media": m, "watched": [], "last": n, "ts": 0})
+        hh["last"], hh["ts"] = n, time.time()  # remember where you are even if you stop early
+        save_json(HIST_FILE, self.hist)
+        self.play_ep(m, n)
+
+    def continue_watching(self):
+        if not self.hist:
+            run_ani(["-c"])  # nothing watched in this window yet: ani-cli's own menu
+            return
+        m = max(self.hist.values(), key=lambda h: h["ts"])["media"]
+        self.select(m)  # opens the panel on the next episode to watch
+        self._start_play(m, int(self.cur[1].get()))
 
     def _on_status(self, msg):
         if self.status:
@@ -584,6 +696,8 @@ class App(tk.Tk):
         row = tk.Frame(self.side, bg=SURF)
         row.pack(fill="x", pady=(6, 14), **pad)
         epv = tk.StringVar(value=str(start))
+        self.cur = (m, epv)
+        epv.trace_add("write", lambda *_: self._schedule_prefetch())
 
         def step(d):
             try:
@@ -607,21 +721,18 @@ class App(tk.Tk):
             except ValueError:
                 self.status.configure(text="Enter an episode number.", fg=BAD)
                 return
-            self.status.configure(text="Starting…", fg=DIM)
-            hh = self.hist.setdefault(str(m["id"]), {"media": m, "watched": [], "last": n, "ts": 0})
-            hh["last"], hh["ts"] = n, time.time()  # remember where you are even if you stop early
-            save_json(HIST_FILE, self.hist)
-            run_ani([*args(), "--exit-after-play"], done=(m, n))
+            self._start_play(m, n)
 
         top = tk.Frame(self.side, bg=SURF)
         top.pack(fill="x", pady=(0, 8), **pad)
         Pill(top, "▶  Play", play, w=PANEL_W - 44 - 60, h=50, style="accent", bg=SURF).pack(side="left")
         Pill(top, "★" if str(m["id"]) in self.marks else "☆", lambda: self.toggle_mark(m), w=50, h=50, style="solid",
              bg=SURF).pack(side="right")
-        Pill(self.side, "Download", lambda: run_ani(["-d", *args()], console=True), w=PANEL_W - 44, h=44, style="ghost",
+        Pill(self.side, "Download", lambda: run_ani(["-d", *args()]), w=PANEL_W - 44, h=44, style="ghost",
              bg=SURF).pack(**pad)
         self.status = tk.Label(self.side, text="", bg=SURF, fg=DIM, wraplength=PANEL_W - 44, justify="left", font=("Segoe UI", 9))
         self.status.pack(anchor="w", pady=12, **pad)
+        self._schedule_prefetch()  # start looking the stream up while the user reads
 
     @staticmethod
     def _progress(w, h, frac):

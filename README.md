@@ -21,6 +21,7 @@ It then starts the app and adds an **Ani** shortcut to your desktop and Start me
 - Click a poster, choose an episode, press **Play**. **SUB / DUB** switches the audio.
 - **History** lists what you started. An episode counts as watched when you close the player past 80%.
   The next time you open a show, the episode box already holds the one to watch next.
+- **Fast start:** while you read a show's page, the app already looks up the stream for the episode in the box (and again when you change it). Play then opens the player almost at once; if you press it sooner, it just waits for that lookup. The next episode is looked up while you watch.
 - **Bookmarks:** press the star next to Play to save a show; the **Bookmarks** button in the top bar lists them. Bookmarked posters carry a gold star.
 - **Download** saves an episode with ani-cli. **Continue** opens ani-cli's own "continue watching" menu.
 
