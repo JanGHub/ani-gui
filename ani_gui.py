@@ -320,6 +320,15 @@ class SubDub(tk.Label):
         self.on_change()
 
 
+def logo_image(size):
+    """App mark: gradient rounded square with a centered play triangle, echoing the episode-row play badge."""
+    img = blob(size, size, round(size * 0.32), grad=(ACC, ACC2))
+    r = size * 0.24
+    cx, cy = size / 2 + size * 0.03, size / 2
+    ImageDraw.Draw(img).polygon([(cx - r * 0.55, cy - r), (cx - r * 0.55, cy + r), (cx + r * 1.05, cy)], fill="white")
+    return img
+
+
 def continue_card_image(poster, title, ep, hover):
     """Small card for the top bar: poster thumb + title + the episode it'll resume on."""
     w, h = 250, 56
@@ -569,9 +578,11 @@ class App(tk.Tk):
         self._top()
         self._body()
         self._chrome()
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()  # open at a normal centered size, not fullscreen
+        w, h = 1320, 800
+        self.geometry(f"{w}x{h}+{(sw - w) // 2}+{(sh - h) // 2}")
         self.deiconify()
-        self.state("zoomed")  # maximize only once mapped: doing this while withdrawn made the window visibly
-        self.after(30, self._pump)  # jump from its initial geometry to full-screen size right after appearing
+        self.after(30, self._pump)
         self.search()
 
     def _close(self):
@@ -599,7 +610,7 @@ class App(tk.Tk):
     def _top(self):
         bar = tk.Frame(self, bg=BG)
         bar.pack(fill="x", padx=24, pady=(18, 6))
-        self.logo = ImageTk.PhotoImage(blob(44, 44, 14, grad=(ACC, ACC2)))
+        self.logo = ImageTk.PhotoImage(logo_image(44))
         tk.Label(bar, image=self.logo, bg=BG, bd=0).pack(side="left")
         tk.Label(bar, text="CessAnime", bg=BG, fg=FG, font=("Segoe UI Semibold", 20)).pack(side="left", padx=(10, 24))
         Pill(bar, "Bookmarks", self.show_bookmarks).pack(side="right")
