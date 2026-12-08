@@ -105,7 +105,7 @@ def cover(m):
     return img.resize((W, H), Image.LANCZOS)
 
 
-THUMB_W, THUMB_H = 96, 54  # episode row thumbnail size, 16:9
+THUMB_W, THUMB_H = 136, 76  # episode row thumbnail size, 16:9 — big enough to read as a real preview
 EP_QUERY = "query($id:Int){Media(id:$id){streamingEpisodes{title thumbnail}}}"
 
 
@@ -437,32 +437,46 @@ def progress_image(w, h, frac):
     return img
 
 
-ROWH = 64  # episode row height (tall enough to hold the thumbnail)
+ROWH = 96  # episode row height (tall enough to hold the bigger thumbnail)
 
 
 def episode_row_image(w, n, kind, hover, thumb=None):
     """A full-width episode row: 'watched' (gradient fill + check), 'next' (accent ring, up next), 'plain'.
-    thumb, if given, is a PIL image (real episode art or a fallback poster crop) shown on the left."""
+    thumb, if given, is a PIL image (real episode art or a fallback poster crop), shown with a play/check
+    badge baked into it so it reads as a clickable preview rather than a flat icon."""
     if kind == "watched":
-        img = blob(w, ROWH, 18, grad=("#a07bff", "#f472b6") if hover else (ACC, ACC2))
+        img = blob(w, ROWH, 20, grad=("#a07bff", "#f472b6") if hover else (ACC, ACC2))
         fg = FG
     elif kind == "next":
-        img = blob(w, ROWH, 18, fill=LINE if hover else SURF2, outline=ACC, ow=2)
+        img = blob(w, ROWH, 20, fill=LINE if hover else SURF2, outline=ACC, ow=2)
         fg = FG
     else:
-        img = blob(w, ROWH, 18, fill=LINE if hover else SURF2)
+        img = blob(w, ROWH, 20, fill=LINE if hover else SURF2)
         fg = DIM
 
-    tx = 24
+    tx = 28
     if thumb is not None:
         tw, th = THUMB_W, THUMB_H
-        ty = (ROWH - th) // 2
+        tx0, ty = 14, (ROWH - th) // 2
+        t = thumb.resize((tw, th), Image.LANCZOS)
+        if kind == "watched":
+            t = ImageEnhance.Brightness(t).enhance(0.55)  # dim the ones already seen
+        ov = Image.new("RGBA", (tw, th), (0, 0, 0, 0))
+        d = ImageDraw.Draw(ov)
+        cx, cy, r = tw / 2, th / 2, min(tw, th) * 0.27
+        d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(12, 12, 18, 170))
+        if kind == "watched":
+            d.text((cx, cy), "✓", font=symbol(int(r * 1.3)), fill=(255, 255, 255, 235), anchor="mm")
+        else:
+            tr = r * 0.48
+            d.polygon([(cx - tr * 0.6, cy - tr), (cx - tr * 0.6, cy + tr), (cx + tr * 1.15, cy)], fill=(255, 255, 255, 235))
+        t = Image.alpha_composite(t.convert("RGBA"), ov).convert("RGB")
         tmask = Image.new("L", (tw * 3, th * 3), 0)
-        ImageDraw.Draw(tmask).rounded_rectangle((0, 0, tw * 3 - 1, th * 3 - 1), 9 * 3, fill=255)
-        img.paste(thumb.resize((tw, th), Image.LANCZOS), (10, ty), tmask.resize((tw, th), Image.LANCZOS))
-        tx = 10 + tw + 16
+        ImageDraw.Draw(tmask).rounded_rectangle((0, 0, tw * 3 - 1, th * 3 - 1), 12 * 3, fill=255)
+        img.paste(t, (tx0, ty), tmask.resize((tw, th), Image.LANCZOS))
+        tx = tx0 + tw + 20
 
-    text_on(img, (tx, ROWH // 2 - 1), f"Episode {n}", font(14, True), fg, "lm")
+    text_on(img, (tx, ROWH // 2 - 1), f"Episode {n}", font(15, True), fg, "lm")
     if kind == "watched":
         ImageDraw.Draw(img).text((w - 30, ROWH // 2), "✓", font=symbol(18), fill=fg, anchor="mm")
     elif kind == "next":
@@ -476,7 +490,6 @@ class FlowCanvas(tk.Frame):
     def __init__(self, parent, tile_w, gap=GAP, vertical=False):
         super().__init__(parent, bg=BG)
         self.tile_w, self.gap, self.cols, self.n, self.vertical = tile_w, gap, 0, 0, vertical
-        self.built_width, self.on_vresize = None, None  # vertical mode: width its rows were last drawn at, and the resize hook
         self.canvas = tk.Canvas(self, bg=BG, highlightthickness=0)
         sb = ttk.Scrollbar(self, style="Slim.Vertical.TScrollbar", command=self.canvas.yview)
         self.canvas.configure(yscrollcommand=sb.set)
@@ -499,10 +512,7 @@ class FlowCanvas(tk.Frame):
     def _resized(self, e):
         self.canvas.itemconfigure(self.win, width=e.width)
         if self.vertical:
-            # rows are baked to a fixed-width image (text/thumbnails drawn with Pillow, not laid out by Tk), so a
-            # real size change needs a redraw, not just a wider container — ask the owner to rebuild, debounced.
-            if self.on_vresize and self.built_width is not None and abs(e.width - self.built_width) > 30:
-                self.on_vresize(e.width)
+            # rows are baked to a fixed-width image at build time; shortcut: not re-wrapped on later resize.
             return
         cols = max(1, e.width // (self.tile_w + self.gap))
         if cols != self.cols:
@@ -554,7 +564,6 @@ class App(tk.Tk):
         self._cc_posters = {}  # id -> PIL poster, so the continue card doesn't refetch on every history update
         self.dgen, self.ep_rows = 0, {}  # detail-page generation counter + its episode-row widgets, for thumbnails
         self._thumbs_cache = {}  # id -> {episode: thumbnail url}, fetched from AniList once per show per session
-        self._detail_resize_job = None  # debounce id for redrawing the open show's page after a real window resize
         self.protocol("WM_DELETE_WINDOW", self._close)
         self._style()
         self._top()
@@ -892,23 +901,12 @@ class App(tk.Tk):
         self.browse.pack_forget()
         for w in self.detail_host.winfo_children():
             w.destroy()
-        fc = FlowCanvas(self.detail_host, tile_w=0, gap=10, vertical=True)
-        fc.on_vresize = self._on_detail_resize
+        fc = FlowCanvas(self.detail_host, tile_w=0, gap=14, vertical=True)
         fc.pack(fill="both", expand=True)
         self.detail_host.pack(fill="both", expand=True)
         self._build_header(fc.header, m, h)
         self.update_idletasks()
         self._build_tiles(fc, m, h, self._real_count(m))
-
-    def _on_detail_resize(self, _w):
-        if self._detail_resize_job:
-            self.after_cancel(self._detail_resize_job)
-        self._detail_resize_job = self.after(250, self._apply_detail_resize)
-
-    def _apply_detail_resize(self):
-        self._detail_resize_job = None
-        if self.open_show:
-            self.open_detail(self.open_show)  # simplest correct redraw: rebuild hero + rows at the new width
 
     def _real_count(self, m):
         """Cached real released-episode count for an airing show (None if AniList already gave a firm total, or we
@@ -970,7 +968,6 @@ class App(tk.Tk):
         next_ep = self.cur[1]
         self.update_idletasks()
         w = max(420, fc.winfo_width() or self.winfo_width() - 48)
-        fc.built_width = w  # lets FlowCanvas notice a real resize later and ask for a redraw at the new width
         count = episode_count(m, h, real)
 
         self.dgen += 1
