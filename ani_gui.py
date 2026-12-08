@@ -105,6 +105,49 @@ def cover(m):
     return img.resize((W, H), Image.LANCZOS)
 
 
+THUMB_W, THUMB_H = 96, 54  # episode row thumbnail size, 16:9
+EP_QUERY = "query($id:Int){Media(id:$id){streamingEpisodes{title thumbnail}}}"
+
+
+def streaming_thumbs(media_id):
+    """-> {episode_number: thumbnail_url} from AniList's streamingEpisodes (real episode-art where a show has it).
+    Episode numbers aren't a real field there, so this is read out of the title text; falls back to listing order."""
+    body = json.dumps({"query": EP_QUERY, "variables": {"id": media_id}})
+    req = urllib.request.Request("https://graphql.anilist.co", body.encode(), {"Content-Type": "application/json", "User-Agent": UA})
+    eps = json.load(urllib.request.urlopen(req, timeout=15))["data"]["Media"]["streamingEpisodes"] or []
+    out = {}
+    for i, e in enumerate(eps, 1):
+        if not e.get("thumbnail"):
+            continue
+        found = re.search(r"\b(\d+)\b", e.get("title") or "")
+        out[int(found.group(1)) if found else i] = e["thumbnail"]
+    return out
+
+
+def episode_thumb(media_id, n, url):
+    f = CACHE / f"ep_{media_id}_{n}.jpg"
+    try:
+        return Image.open(f).convert("RGB")
+    except Exception:
+        data = urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": UA}), timeout=15).read()
+        img = Image.open(io.BytesIO(data)).convert("RGB")
+        try:
+            CACHE.mkdir(exist_ok=True)
+            f.write_bytes(data)
+        except OSError:
+            pass
+        return img
+
+
+def fallback_thumb(poster, n):
+    """No real episode art for this one: fake a "frame" by panning across the poster, varied per episode so the
+    list still reads as distinct rows rather than one image repeated."""
+    pw, ph = poster.size
+    ch = max(1, int(pw * THUMB_H / THUMB_W))
+    y0 = (n * 37) % max(1, ph - ch) if ph > ch else 0
+    return poster.crop((0, y0, pw, y0 + ch))
+
+
 def run_ani(args):
     """Download / ani-cli's own menu: these need a visible console."""
     subprocess.Popen([BASH, SCRIPT, *args], creationflags=subprocess.CREATE_NEW_CONSOLE, env=ENV)
@@ -277,6 +320,35 @@ class SubDub(tk.Label):
         self.on_change()
 
 
+def continue_card_image(poster, title, ep, hover):
+    """Small card for the top bar: poster thumb + title + the episode it'll resume on."""
+    w, h = 250, 56
+    img = blob(w, h, 16, fill=SURF2 if hover else SURF, outline=LINE)
+    pw, ph = 40, 40
+    pm = Image.new("L", (pw * 3, ph * 3), 0)
+    ImageDraw.Draw(pm).rounded_rectangle((0, 0, pw * 3 - 1, ph * 3 - 1), 10 * 3, fill=255)
+    img.paste(poster.resize((pw, ph), Image.LANCZOS), (8, (h - ph) // 2), pm.resize((pw, ph), Image.LANCZOS))
+    tx = 8 + pw + 12
+    text_on(img, (tx, 17), "CONTINUE WATCHING", font(9, True), ACC2, "lm")
+    text_on(img, (tx, 36), textwrap.shorten(title, 20, placeholder="…") + f" · Ep {ep}", font(12, True), FG, "lm")
+    return img
+
+
+class ContinueCard(tk.Label):
+    """Replaces separate Continue/History buttons: shows the most recently watched show; click to jump back in."""
+    def __init__(self, parent, cmd):
+        super().__init__(parent, bg=BG, bd=0, cursor="hand2")
+        self.n_img = self.h_img = None
+        self.bind("<Button-1>", lambda e: cmd())
+        self.bind("<Enter>", lambda e: self.h_img and self.configure(image=self.h_img))
+        self.bind("<Leave>", lambda e: self.n_img and self.configure(image=self.n_img))
+
+    def update_card(self, poster, title, ep):
+        self.n_img = ImageTk.PhotoImage(continue_card_image(poster, title, ep, False))
+        self.h_img = ImageTk.PhotoImage(continue_card_image(poster, title, ep, True))
+        self.configure(image=self.n_img)
+
+
 def poster_image(img, m, h, hover, marked=False):
     """Rounded poster with score badge, watched-progress bar and a hover ring."""
     w_, h_ = img.size
@@ -365,21 +437,32 @@ def progress_image(w, h, frac):
     return img
 
 
-ROWH = 52  # episode row height
+ROWH = 64  # episode row height (tall enough to hold the thumbnail)
 
 
-def episode_row_image(w, n, kind, hover):
-    """A full-width episode row: 'watched' (gradient fill + check), 'next' (accent ring, up next), 'plain'."""
+def episode_row_image(w, n, kind, hover, thumb=None):
+    """A full-width episode row: 'watched' (gradient fill + check), 'next' (accent ring, up next), 'plain'.
+    thumb, if given, is a PIL image (real episode art or a fallback poster crop) shown on the left."""
     if kind == "watched":
-        img = blob(w, ROWH, ROWH // 2, grad=("#a07bff", "#f472b6") if hover else (ACC, ACC2))
+        img = blob(w, ROWH, 18, grad=("#a07bff", "#f472b6") if hover else (ACC, ACC2))
         fg = FG
     elif kind == "next":
-        img = blob(w, ROWH, ROWH // 2, fill=LINE if hover else SURF2, outline=ACC, ow=2)
+        img = blob(w, ROWH, 18, fill=LINE if hover else SURF2, outline=ACC, ow=2)
         fg = FG
     else:
-        img = blob(w, ROWH, ROWH // 2, fill=LINE if hover else SURF2)
+        img = blob(w, ROWH, 18, fill=LINE if hover else SURF2)
         fg = DIM
-    text_on(img, (24, ROWH // 2 - 1), f"Episode {n}", font(14, True), fg, "lm")
+
+    tx = 24
+    if thumb is not None:
+        tw, th = THUMB_W, THUMB_H
+        ty = (ROWH - th) // 2
+        tmask = Image.new("L", (tw * 3, th * 3), 0)
+        ImageDraw.Draw(tmask).rounded_rectangle((0, 0, tw * 3 - 1, th * 3 - 1), 9 * 3, fill=255)
+        img.paste(thumb.resize((tw, th), Image.LANCZOS), (10, ty), tmask.resize((tw, th), Image.LANCZOS))
+        tx = 10 + tw + 16
+
+    text_on(img, (tx, ROWH // 2 - 1), f"Episode {n}", font(14, True), fg, "lm")
     if kind == "watched":
         ImageDraw.Draw(img).text((w - 30, ROWH // 2), "✓", font=symbol(18), fill=fg, anchor="mm")
     elif kind == "next":
@@ -451,6 +534,7 @@ class App(tk.Tk):
         self.title("CessAnime")
         self.geometry("1320x800")
         self.minsize(980, 620)
+        self.state("zoomed")  # start maximized: a fixed size cut off the bottom of the episode list on smaller screens
         try:
             self.iconbitmap(str(Path(__file__).with_name("ani.ico")))
         except tk.TclError:
@@ -463,6 +547,9 @@ class App(tk.Tk):
         self.rpool = ThreadPoolExecutor(2)  # stream lookups (heavy: many small processes), kept apart from the covers
         self.ready, self.pending, self.cur, self._pf = {}, {}, None, None  # looked-up streams, running lookups, open show+ep, timer
         self.real_eps = {}  # id -> (timestamp, real released-episode count) for airing shows
+        self._cc_posters = {}  # id -> PIL poster, so the continue card doesn't refetch on every history update
+        self.dgen, self.ep_rows = 0, {}  # detail-page generation counter + its episode-row widgets, for thumbnails
+        self._thumbs_cache = {}  # id -> {episode: thumbnail url}, fetched from AniList once per show per session
         self.protocol("WM_DELETE_WINDOW", self._close)
         self._style()
         self._top()
@@ -500,14 +587,14 @@ class App(tk.Tk):
         self.logo = ImageTk.PhotoImage(blob(44, 44, 14, grad=(ACC, ACC2)))
         tk.Label(bar, image=self.logo, bg=BG, bd=0).pack(side="left")
         tk.Label(bar, text="CessAnime", bg=BG, fg=FG, font=("Segoe UI Semibold", 20)).pack(side="left", padx=(10, 24))
-        Pill(bar, "Continue", self.continue_watching).pack(side="right")
-        Pill(bar, "History", self.show_history).pack(side="right", padx=10)
         Pill(bar, "Bookmarks", self.show_bookmarks).pack(side="right")
         self.sd = SubDub(bar, self._schedule_prefetch)
         self.sd.pack(side="right", padx=(0, 10))
+        self.continue_card = ContinueCard(bar, self.continue_watching)
         self.search_bar = SearchBar(bar, self.search)
         self.search_bar.pack(side="left", fill="x", expand=True, padx=(0, 16))
         self.search_bar.entry.focus()
+        self._refresh_continue_card()
 
     def _body(self):
         main = tk.Frame(self, bg=BG)
@@ -524,10 +611,6 @@ class App(tk.Tk):
     def search(self):
         q = self.search_bar.get()
         self.load(lambda: anilist(q), f"Results for “{q}”" if q else "Trending now", None if q else trending_cache())
-
-    def show_history(self):
-        recent = sorted(self.hist.values(), key=lambda h: -h["ts"])
-        self.load(lambda: [h["media"] for h in recent], "Your history")
 
     def show_bookmarks(self):
         marked = sorted(self.marks.values(), key=lambda b: -b["ts"])
@@ -640,7 +723,7 @@ class App(tk.Tk):
                     Q.put(("status", None, "Failed: " + str(e)))
                     return
                 Q.put(("status", None, "Playing…"))
-                p = subprocess.Popen([MPV, "--force-window=immediate", "--ytdl=no", *args], stdin=subprocess.DEVNULL,
+                p = subprocess.Popen([MPV, "--force-window=immediate", "--fullscreen", "--ytdl=no", *args], stdin=subprocess.DEVNULL,
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
                                      errors="replace", creationflags=subprocess.CREATE_NO_WINDOW)
                 nxt = threading.Timer(45, lambda: Q.put(("prefetch", None, (m, n + 1))))  # next episode looks itself up meanwhile
@@ -670,14 +753,41 @@ class App(tk.Tk):
         self.play_ep(m, n)
         if self.open_show and self.open_show["id"] == m["id"]:
             self._refresh_tiles()
+        self._refresh_continue_card()
 
     def continue_watching(self):
-        if not self.hist:
-            run_ani(["-c"])  # nothing watched in this window yet: ani-cli's own menu
-            return
-        m = max(self.hist.values(), key=lambda h: h["ts"])["media"]
+        h = max(self.hist.values(), key=lambda h: h["ts"])
+        m = h["media"]
         self.open_detail(m)
-        self._start_play(m, resume_ep(m, self.hist.get(str(m["id"]))))
+        self._start_play(m, resume_ep(m, h))
+
+    def _refresh_continue_card(self):
+        if not self.hist:
+            self.continue_card.pack_forget()
+            return
+        h = max(self.hist.values(), key=lambda h: h["ts"])
+        m = h["media"]
+        cached = self._cc_posters.get(m["id"])
+        if cached:
+            self._show_continue_card(m, h, cached)
+            return
+
+        def job():
+            try:
+                poster = cover(m)
+            except Exception:
+                poster = Image.new("RGB", (W, H), SURF2)
+            self._cc_posters[m["id"]] = poster
+            Q.put(("cccover", None, (m, h, poster)))
+        self.pool.submit(job)
+
+    def _on_cccover(self, data):
+        self._show_continue_card(*data)
+
+    def _show_continue_card(self, m, h, poster):
+        title = m["title"]["english"] or m["title"]["romaji"]
+        self.continue_card.update_card(poster, title, resume_ep(m, h))
+        self.continue_card.pack(side="right", padx=(0, 10))
 
     def _on_status(self, msg):
         if self.status:
@@ -694,6 +804,7 @@ class App(tk.Tk):
                 self._set_poster(i)
         if self.open_show and self.open_show["id"] == m["id"]:
             self._refresh_tiles()
+        self._refresh_continue_card()
 
     def _on_err(self, msg):
         for w in self.grid_fc.tiles.winfo_children():
@@ -842,23 +953,62 @@ class App(tk.Tk):
         next_ep = self.cur[1]
         self.update_idletasks()
         w = max(420, fc.winfo_width() or self.winfo_width() - 48)  # shortcut: baked at this width, not re-wrapped on later resize
+        count = episode_count(m, h, real)
 
+        self.dgen += 1
+        dgen = self.dgen
+        self.ep_rows = {}
         frames = []
-        for n in range(1, episode_count(m, h, real) + 1):
+        for n in range(1, count + 1):
             kind = "watched" if n in watched else ("next" if n == next_ep else "plain")
             img = ImageTk.PhotoImage(episode_row_image(w, n, kind, False))
             lbl = tk.Label(fc.tiles, image=img, bg=BG, bd=0, cursor="hand2")
-            lbl.img, lbl.hover_img, lbl.kind, lbl.w, lbl.n = img, None, kind, w, n
+            lbl.img, lbl.hover_img, lbl.kind, lbl.w, lbl.n, lbl.thumb = img, None, kind, w, n, None
             lbl.bind("<Button-1>", lambda e, n=n: self._start_play(m, n))
             lbl.bind("<Enter>", lambda e, lbl=lbl: self._row_hover(lbl, m, True))
             lbl.bind("<Leave>", lambda e, lbl=lbl: self._row_hover(lbl, m, False))
             frames.append(lbl)
+            self.ep_rows[n] = lbl
         fc.set_tiles(frames)
+        self.pool.submit(self._load_ep_thumbs, m, count, dgen)
+
+    def _load_ep_thumbs(self, m, count, dgen):
+        thumbs = self._thumbs_cache.get(m["id"])
+        if thumbs is None:
+            try:
+                thumbs = streaming_thumbs(m["id"])
+            except Exception:
+                thumbs = {}
+            self._thumbs_cache[m["id"]] = thumbs
+        poster = None
+        for n in range(1, count + 1):
+            url = thumbs.get(n)
+            try:
+                if url:
+                    img = episode_thumb(m["id"], n, url)
+                else:
+                    poster = poster if poster is not None else cover(m)
+                    img = fallback_thumb(poster, n)
+            except Exception:
+                continue  # that one row just stays without a thumbnail
+            Q.put(("epthumb", None, (dgen, n, img)))
+
+    def _on_epthumb(self, data):
+        dgen, n, img = data
+        if dgen != self.dgen:
+            return  # user moved to a different show's page meanwhile
+        lbl = self.ep_rows.get(n)
+        if not lbl:
+            return
+        lbl.thumb = img
+        lbl.img = ImageTk.PhotoImage(episode_row_image(lbl.w, lbl.n, lbl.kind, False, img))
+        lbl.hover_img = None  # rebuilt lazily next hover, now with the thumbnail
+        lbl.configure(image=lbl.img)
 
     def _row_hover(self, lbl, m, on):
         if on:
             if lbl.hover_img is None:
-                lbl.hover_img = ImageTk.PhotoImage(episode_row_image(lbl.w, lbl.n, lbl.kind, True))
+                lbl.hover_img = ImageTk.PhotoImage(episode_row_image(lbl.w, lbl.n, lbl.kind, True, lbl.thumb))
             lbl.configure(image=lbl.hover_img)
             self._hover_ep(m, lbl.n)
         else:
