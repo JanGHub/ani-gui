@@ -1,9 +1,9 @@
-# ani-gui installer for a fresh Windows 10/11 PC. Run it again any time to update and start the app.
+# CessAnime installer for a fresh Windows 10/11 PC. Run it again any time to update and start the app.
 & {
     $ErrorActionPreference = "Stop"
-    $Repo = "JanGHub/ani-gui"
+    $Repo = "JanGHub/cessanime"
     $Branch = "main"
-    $Dir = if ($env:ANI_GUI_DIR) { $env:ANI_GUI_DIR } else { Join-Path $env:LOCALAPPDATA "ani-gui" }
+    $Dir = if ($env:ANI_GUI_DIR) { $env:ANI_GUI_DIR } else { Join-Path $env:LOCALAPPDATA "CessAnime" }
 
     function Say($m) { Write-Host ">> $m" -ForegroundColor Magenta }
     function Have($c) { [bool](Get-Command $c -ErrorAction SilentlyContinue) }
@@ -46,7 +46,7 @@
     if (-not (Test-Path $pyw)) { $pyw = $py }
     if (-not $env:ANI_GUI_NO_SHORTCUT) {
         $ws = New-Object -ComObject WScript.Shell
-        foreach ($lnk in @("$([Environment]::GetFolderPath('Desktop'))\Ani.lnk", "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Ani.lnk")) {
+        foreach ($lnk in @("$([Environment]::GetFolderPath('Desktop'))\CessAnime.lnk", "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\CessAnime.lnk")) {
             $s = $ws.CreateShortcut($lnk)
             $s.TargetPath = $pyw
             $s.Arguments = "`"$script`""
@@ -56,6 +56,6 @@
         }
     }
 
-    Say "Done. Starting Ani - next time use the 'Ani' shortcut on your desktop."
+    Say "Done. Starting CessAnime - next time use the 'CessAnime' shortcut on your desktop."
     if (-not $env:ANI_GUI_NO_START) { Start-Process $pyw -ArgumentList "`"$script`"" -WorkingDirectory $Dir }
 }

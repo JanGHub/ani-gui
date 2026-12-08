@@ -12,7 +12,6 @@ from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageTk
 BG, SURF, SURF2, LINE = "#0d0d12", "#16161f", "#202030", "#2c2c40"
 FG, DIM, ACC, ACC2, BAD = "#f1f1f7", "#9494ab", "#8b5cf6", "#ec4899", "#ff6b81"
 W, H, GAP = 170, 245, 16                      # poster size, spacing between cards
-TILE = 56                                     # episode tile size
 
 # --- ani-cli plumbing ---
 ANI = shutil.which("ani-cli.cmd") or shutil.which("ani-cli")
@@ -74,14 +73,15 @@ def resume_ep(m, h):
     return min(h["last"] + 1 if h["last"] in h["watched"] else h["last"], eps)
 
 
-def episode_count(m, h):
+def episode_count(m, h, real=None):
     """How many episode tiles to show. AniList sometimes doesn't know the total for an airing show (episodes=None);
-    shortcut: default to a generous round number that grows with how far the user already got, and never shrinks
-    below what AniList does report. Upgrade: ask ani-cli for the real released count if this proves too small."""
+    use the real released count once ani-cli has told us (see latest_real_episode), else a rough guess until then."""
     if m["episodes"]:
         return m["episodes"]
+    if real:
+        return real
     last = h["last"] if h else 0
-    return max(24, (last + 4 + 11) // 12 * 12)
+    return max(12, last + 1)
 
 
 def anilist(q):
@@ -134,6 +134,16 @@ def resolve(title, ep, dub):
         msg = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", p.stdout + p.stderr)
         raise RuntimeError(" | ".join([l.strip() for l in msg.splitlines() if l.strip()][-3:]) or "ani-cli found no stream")
     return [l.rstrip("\r") for l in tail.splitlines() if l.strip()]
+
+
+def latest_real_episode(title, dub):
+    """-> the real highest released episode number for an ongoing show, or None. ani-cli's own "-e -1" resolves to
+    the last entry of its real episode list, which it embeds in the player's --force-media-title mpv argument."""
+    for a in resolve(title, -1, dub):
+        found = re.search(r"--force-media-title=.*Episode (\d+)$", a)
+        if found:
+            return int(found.group(1))
+    return None
 
 
 # --- drawing helpers (everything is rendered with Pillow at 3x and scaled down, so edges are smooth) ---
@@ -355,21 +365,34 @@ def progress_image(w, h, frac):
     return img
 
 
-def tile_image(kind, hover):
-    """kind: 'watched' (gradient fill), 'next' (accent ring, up next), 'plain' (not yet watched)."""
+ROWH = 52  # episode row height
+
+
+def episode_row_image(w, n, kind, hover):
+    """A full-width episode row: 'watched' (gradient fill + check), 'next' (accent ring, up next), 'plain'."""
     if kind == "watched":
-        return blob(TILE, TILE, 14, grad=("#a07bff", "#f472b6") if hover else (ACC, ACC2))
-    if kind == "next":
-        return blob(TILE, TILE, 14, fill=LINE if hover else SURF2, outline=ACC, ow=2)
-    return blob(TILE, TILE, 14, fill=LINE if hover else SURF2)
+        img = blob(w, ROWH, ROWH // 2, grad=("#a07bff", "#f472b6") if hover else (ACC, ACC2))
+        fg = FG
+    elif kind == "next":
+        img = blob(w, ROWH, ROWH // 2, fill=LINE if hover else SURF2, outline=ACC, ow=2)
+        fg = FG
+    else:
+        img = blob(w, ROWH, ROWH // 2, fill=LINE if hover else SURF2)
+        fg = DIM
+    text_on(img, (24, ROWH // 2 - 1), f"Episode {n}", font(14, True), fg, "lm")
+    if kind == "watched":
+        ImageDraw.Draw(img).text((w - 30, ROWH // 2), "✓", font=symbol(18), fill=fg, anchor="mm")
+    elif kind == "next":
+        text_on(img, (w - 24, ROWH // 2 - 1), "Up next", font(11, True), ACC2, "rm")
+    return img
 
 
 class FlowCanvas(tk.Frame):
-    """Scrollable area with an optional free-form header (packed) followed by same-size tiles reflowed into a grid
-    as the window resizes. Used for both the poster grid and an episode-tile grid."""
-    def __init__(self, parent, tile_w, gap=GAP):
+    """Scrollable area with an optional free-form header (packed) followed by either same-size tiles reflowed into
+    a grid as the window resizes (browse grid), or full-width rows stacked top to bottom (episode list)."""
+    def __init__(self, parent, tile_w, gap=GAP, vertical=False):
         super().__init__(parent, bg=BG)
-        self.tile_w, self.gap, self.cols, self.n = tile_w, gap, 0, 0
+        self.tile_w, self.gap, self.cols, self.n, self.vertical = tile_w, gap, 0, 0, vertical
         self.canvas = tk.Canvas(self, bg=BG, highlightthickness=0)
         sb = ttk.Scrollbar(self, style="Slim.Vertical.TScrollbar", command=self.canvas.yview)
         self.canvas.configure(yscrollcommand=sb.set)
@@ -391,6 +414,8 @@ class FlowCanvas(tk.Frame):
 
     def _resized(self, e):
         self.canvas.itemconfigure(self.win, width=e.width)
+        if self.vertical:  # rows are baked at a fixed width when built; see FlowCanvas docstring
+            return
         cols = max(1, e.width // (self.tile_w + self.gap))
         if cols != self.cols:
             self.cols = cols
@@ -403,6 +428,11 @@ class FlowCanvas(tk.Frame):
                 w.destroy()
         self.n = len(frames)
         self.canvas.yview_moveto(0)
+        if self.vertical:
+            for f in frames:
+                f.pack(fill="x", pady=self.gap // 2)
+            self._frames = frames
+            return
         for i, f in enumerate(frames):
             f.grid(row=0, column=0)  # placed for real in _layout once self.cols is known
         self._frames = frames
@@ -418,7 +448,7 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.withdraw()  # build the whole window first so it never flashes empty
-        self.title("Ani")
+        self.title("CessAnime")
         self.geometry("1320x800")
         self.minsize(980, 620)
         try:
@@ -432,6 +462,7 @@ class App(tk.Tk):
         self.pool = ThreadPoolExecutor(8)  # cover download + poster drawing, off the UI thread
         self.rpool = ThreadPoolExecutor(2)  # stream lookups (heavy: many small processes), kept apart from the covers
         self.ready, self.pending, self.cur, self._pf = {}, {}, None, None  # looked-up streams, running lookups, open show+ep, timer
+        self.real_eps = {}  # id -> (timestamp, real released-episode count) for airing shows
         self.protocol("WM_DELETE_WINDOW", self._close)
         self._style()
         self._top()
@@ -468,7 +499,7 @@ class App(tk.Tk):
         bar.pack(fill="x", padx=24, pady=(18, 6))
         self.logo = ImageTk.PhotoImage(blob(44, 44, 14, grad=(ACC, ACC2)))
         tk.Label(bar, image=self.logo, bg=BG, bd=0).pack(side="left")
-        tk.Label(bar, text="ani", bg=BG, fg=FG, font=("Segoe UI Semibold", 20)).pack(side="left", padx=(10, 24))
+        tk.Label(bar, text="CessAnime", bg=BG, fg=FG, font=("Segoe UI Semibold", 20)).pack(side="left", padx=(10, 24))
         Pill(bar, "Continue", self.continue_watching).pack(side="right")
         Pill(bar, "History", self.show_history).pack(side="right", padx=10)
         Pill(bar, "Bookmarks", self.show_bookmarks).pack(side="right")
@@ -744,12 +775,36 @@ class App(tk.Tk):
         self.browse.pack_forget()
         for w in self.detail_host.winfo_children():
             w.destroy()
-        fc = FlowCanvas(self.detail_host, tile_w=TILE, gap=10)
+        fc = FlowCanvas(self.detail_host, tile_w=0, gap=10, vertical=True)
         fc.pack(fill="both", expand=True)
         self.detail_host.pack(fill="both", expand=True)
         self._build_header(fc.header, m, h)
         self.update_idletasks()
-        self._build_tiles(fc, m, h)
+        self._build_tiles(fc, m, h, self._real_count(m))
+
+    def _real_count(self, m):
+        """Cached real released-episode count for an airing show (None if AniList already gave a firm total, or we
+        haven't asked ani-cli yet / the answer is stale) — kicks off a background refresh when it's missing."""
+        if m["episodes"]:
+            return None
+        cached = self.real_eps.get(m["id"])
+        if cached and time.time() - cached[0] < READY_TTL:
+            return cached[1]
+        self.rpool.submit(self._fetch_real_count, m)
+        return cached[1] if cached else None
+
+    def _fetch_real_count(self, m):
+        try:
+            n = latest_real_episode(m["title"]["romaji"], self.sd.dub)
+        except Exception:
+            n = None
+        if n:
+            self.real_eps[m["id"]] = (time.time(), n)
+            Q.put(("realcount", None, m))
+
+    def _on_realcount(self, m):
+        if self.open_show and self.open_show["id"] == m["id"]:
+            self._refresh_tiles()
 
     def _build_header(self, parent, m, h):
         title = m["title"]["english"] or m["title"]["romaji"]
@@ -782,25 +837,32 @@ class App(tk.Tk):
         self.status.pack(anchor="w", pady=(0, 10))
         tk.Label(parent, text="EPISODES", bg=BG, fg=DIM, font=("Segoe UI Semibold", 10)).pack(anchor="w", pady=(4, 10))
 
-    def _build_tiles(self, fc, m, h):
+    def _build_tiles(self, fc, m, h, real=None):
         watched = set(h["watched"]) if h else set()
         next_ep = self.cur[1]
-        bgs = {k: [ImageTk.PhotoImage(tile_image(k, False)), ImageTk.PhotoImage(tile_image(k, True))] for k in
-               ("watched", "next", "plain")}
-        self._tile_bgs = bgs  # keep references alive
+        self.update_idletasks()
+        w = max(420, fc.winfo_width() or self.winfo_width() - 48)  # shortcut: baked at this width, not re-wrapped on later resize
 
         frames = []
-        for n in range(1, episode_count(m, h) + 1):
+        for n in range(1, episode_count(m, h, real) + 1):
             kind = "watched" if n in watched else ("next" if n == next_ep else "plain")
-            fg = FG if kind == "watched" else (FG if kind == "next" else DIM)
-            lbl = tk.Label(fc.tiles, image=bgs[kind][0], text=str(n), compound="center", fg=fg, bg=BG, bd=0,
-                          font=("Segoe UI Semibold", 11), cursor="hand2")
-            lbl.kind = kind
+            img = ImageTk.PhotoImage(episode_row_image(w, n, kind, False))
+            lbl = tk.Label(fc.tiles, image=img, bg=BG, bd=0, cursor="hand2")
+            lbl.img, lbl.hover_img, lbl.kind, lbl.w, lbl.n = img, None, kind, w, n
             lbl.bind("<Button-1>", lambda e, n=n: self._start_play(m, n))
-            lbl.bind("<Enter>", lambda e, lbl=lbl: (lbl.configure(image=bgs[lbl.kind][1]), self._hover_ep(m, n)))
-            lbl.bind("<Leave>", lambda e, lbl=lbl: lbl.configure(image=bgs[lbl.kind][0]))
+            lbl.bind("<Enter>", lambda e, lbl=lbl: self._row_hover(lbl, m, True))
+            lbl.bind("<Leave>", lambda e, lbl=lbl: self._row_hover(lbl, m, False))
             frames.append(lbl)
         fc.set_tiles(frames)
+
+    def _row_hover(self, lbl, m, on):
+        if on:
+            if lbl.hover_img is None:
+                lbl.hover_img = ImageTk.PhotoImage(episode_row_image(lbl.w, lbl.n, lbl.kind, True))
+            lbl.configure(image=lbl.hover_img)
+            self._hover_ep(m, lbl.n)
+        else:
+            lbl.configure(image=lbl.img)
 
     def _hover_ep(self, m, n):
         self.cur = (m, n)
@@ -827,7 +889,7 @@ if __name__ == "__main__":
         raise SystemExit("ani-cli not found on PATH")
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(1)  # crisp text on high-DPI screens
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("JanGHub.Ani")  # own taskbar icon, not python's
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("JanGHub.CessAnime")  # own taskbar icon, not python's
     except Exception:
         pass
     App().mainloop()
