@@ -476,6 +476,7 @@ class FlowCanvas(tk.Frame):
     def __init__(self, parent, tile_w, gap=GAP, vertical=False):
         super().__init__(parent, bg=BG)
         self.tile_w, self.gap, self.cols, self.n, self.vertical = tile_w, gap, 0, 0, vertical
+        self.built_width, self.on_vresize = None, None  # vertical mode: width its rows were last drawn at, and the resize hook
         self.canvas = tk.Canvas(self, bg=BG, highlightthickness=0)
         sb = ttk.Scrollbar(self, style="Slim.Vertical.TScrollbar", command=self.canvas.yview)
         self.canvas.configure(yscrollcommand=sb.set)
@@ -497,7 +498,11 @@ class FlowCanvas(tk.Frame):
 
     def _resized(self, e):
         self.canvas.itemconfigure(self.win, width=e.width)
-        if self.vertical:  # rows are baked at a fixed width when built; see FlowCanvas docstring
+        if self.vertical:
+            # rows are baked to a fixed-width image (text/thumbnails drawn with Pillow, not laid out by Tk), so a
+            # real size change needs a redraw, not just a wider container — ask the owner to rebuild, debounced.
+            if self.on_vresize and self.built_width is not None and abs(e.width - self.built_width) > 30:
+                self.on_vresize(e.width)
             return
         cols = max(1, e.width // (self.tile_w + self.gap))
         if cols != self.cols:
@@ -534,7 +539,6 @@ class App(tk.Tk):
         self.title("CessAnime")
         self.geometry("1320x800")
         self.minsize(980, 620)
-        self.state("zoomed")  # start maximized: a fixed size cut off the bottom of the episode list on smaller screens
         try:
             self.iconbitmap(str(Path(__file__).with_name("ani.ico")))
         except tk.TclError:
@@ -550,13 +554,15 @@ class App(tk.Tk):
         self._cc_posters = {}  # id -> PIL poster, so the continue card doesn't refetch on every history update
         self.dgen, self.ep_rows = 0, {}  # detail-page generation counter + its episode-row widgets, for thumbnails
         self._thumbs_cache = {}  # id -> {episode: thumbnail url}, fetched from AniList once per show per session
+        self._detail_resize_job = None  # debounce id for redrawing the open show's page after a real window resize
         self.protocol("WM_DELETE_WINDOW", self._close)
         self._style()
         self._top()
         self._body()
         self._chrome()
         self.deiconify()
-        self.after(30, self._pump)
+        self.state("zoomed")  # maximize only once mapped: doing this while withdrawn made the window visibly
+        self.after(30, self._pump)  # jump from its initial geometry to full-screen size right after appearing
         self.search()
 
     def _close(self):
@@ -887,11 +893,22 @@ class App(tk.Tk):
         for w in self.detail_host.winfo_children():
             w.destroy()
         fc = FlowCanvas(self.detail_host, tile_w=0, gap=10, vertical=True)
+        fc.on_vresize = self._on_detail_resize
         fc.pack(fill="both", expand=True)
         self.detail_host.pack(fill="both", expand=True)
         self._build_header(fc.header, m, h)
         self.update_idletasks()
         self._build_tiles(fc, m, h, self._real_count(m))
+
+    def _on_detail_resize(self, _w):
+        if self._detail_resize_job:
+            self.after_cancel(self._detail_resize_job)
+        self._detail_resize_job = self.after(250, self._apply_detail_resize)
+
+    def _apply_detail_resize(self):
+        self._detail_resize_job = None
+        if self.open_show:
+            self.open_detail(self.open_show)  # simplest correct redraw: rebuild hero + rows at the new width
 
     def _real_count(self, m):
         """Cached real released-episode count for an airing show (None if AniList already gave a firm total, or we
@@ -952,7 +969,8 @@ class App(tk.Tk):
         watched = set(h["watched"]) if h else set()
         next_ep = self.cur[1]
         self.update_idletasks()
-        w = max(420, fc.winfo_width() or self.winfo_width() - 48)  # shortcut: baked at this width, not re-wrapped on later resize
+        w = max(420, fc.winfo_width() or self.winfo_width() - 48)
+        fc.built_width = w  # lets FlowCanvas notice a real resize later and ask for a redraw at the new width
         count = episode_count(m, h, real)
 
         self.dgen += 1
