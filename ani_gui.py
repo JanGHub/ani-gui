@@ -2,6 +2,7 @@
 Remembers last episode + watched episodes in ani_gui_history.json.
 Run: python ani_gui.py   (needs ani-cli, Git for Windows, Pillow)"""
 import ctypes, io, json, os, queue, re, shutil, subprocess, textwrap, threading, time, tkinter as tk, urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tkinter import ttk
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageTk
@@ -26,21 +27,32 @@ SCRIPT = open(ANI, encoding="utf-8", errors="replace").readline().split(None, 1)
 UA = "Mozilla/5.0"  # AniList/Cloudflare rejects urllib's default agent (HTTP 403, code 1010)
 Q = queue.Queue()  # worker threads -> UI thread
 HIST_FILE = Path(__file__).with_name("ani_gui_history.json")
+MARK_FILE = Path(__file__).with_name("ani_gui_bookmarks.json")
+CACHE = Path(__file__).with_name("cache")  # covers + last trending list, so the next start is instant
 WATCHED_PCT = 80  # an episode counts as watched when mpv is closed at >= this percent
 
 QUERY = """query($q:String,$s:[MediaSort]){Page(perPage:30){media(search:$q,type:ANIME,sort:$s){
 id title{romaji english} episodes averageScore coverImage{large} description(asHtml:false)}}}"""
 
 
-def load_hist():
+def load_json(path):
     try:
-        return json.loads(HIST_FILE.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}  # first run or unreadable file: start empty rather than crash
 
 
-def save_hist(h):
-    HIST_FILE.write_text(json.dumps(h, ensure_ascii=False, indent=1), encoding="utf-8")
+def save_json(path, data):
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def trending_cache():  # (read, write) pair for App.load
+    f = CACHE / "trending.json"
+
+    def put(items):
+        CACHE.mkdir(exist_ok=True)
+        save_json(f, {"items": items})
+    return (lambda: load_json(f).get("items")), put
 
 
 def ranges(nums):  # [1,2,3,5] -> "1-3, 5"
@@ -59,9 +71,19 @@ def anilist(q):
     return json.load(urllib.request.urlopen(req, timeout=15))["data"]["Page"]["media"]
 
 
-def cover(url, size):
-    img = Image.open(io.BytesIO(urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": UA}), timeout=15).read())).convert("RGB")
-    return img.resize(size, Image.LANCZOS)
+def cover(m):
+    f = CACHE / f"{m['id']}.jpg"
+    try:
+        img = Image.open(f).convert("RGB")
+    except Exception:  # not cached yet, or a half-written file: download again
+        data = urllib.request.urlopen(urllib.request.Request(m["coverImage"]["large"], headers={"User-Agent": UA}), timeout=15).read()
+        img = Image.open(io.BytesIO(data)).convert("RGB")
+        try:
+            CACHE.mkdir(exist_ok=True)
+            f.write_bytes(data)
+        except OSError:
+            pass
+    return img.resize((W, H), Image.LANCZOS)
 
 
 def run_ani(args, console=False, done=None):
@@ -125,7 +147,10 @@ def pill_image(text, w, h, style, hover, bg):
         img = blob(w, h, h // 2, fill=SURF2 if hover else SURF, outline=LINE, bg=bg)
     else:  # solid
         img = blob(w, h, h // 2, fill=LINE if hover else SURF2, bg=bg)
-    if text.startswith("▶"):  # the UI font has no play glyph, so draw the triangle
+    if text in ("★", "☆"):  # bookmark toggle: the UI font has no star glyph, so use the symbol font
+        ImageDraw.Draw(img).text((w / 2, h / 2), text, font=ImageFont.truetype(r"C:\Windows\Fonts\seguisym.ttf", 24),
+                                 fill="#fbbf24" if text == "★" else DIM, anchor="mm")
+    elif text.startswith("▶"):  # the UI font has no play glyph, so draw the triangle
         label, f = text[1:].strip(), font(15, True)
         x0 = (w - (12 + 10 + f.getlength(label))) / 2
         ImageDraw.Draw(img).polygon([(x0, h / 2 - 7), (x0, h / 2 + 7), (x0 + 12, h / 2)], fill=FG)
@@ -202,7 +227,7 @@ class SubDub(tk.Label):
         self.configure(image=self.imgs[self.dub])
 
 
-def poster_image(img, m, h, hover):
+def poster_image(img, m, h, hover, marked=False):
     """Rounded poster with score badge, watched-progress bar and a hover ring."""
     w_, h_ = img.size
     s = 3
@@ -214,6 +239,12 @@ def poster_image(img, m, h, hover):
         d = ImageDraw.Draw(base)
         d.text((22 * s, 21 * s), "★", font=ImageFont.truetype(r"C:\Windows\Fonts\seguisym.ttf", 13 * s), fill="#fbbf24", anchor="lm")
         d.text((34 * s, 21 * s), str(m["averageScore"]), font=font(13 * s, True), fill=FG, anchor="lm")
+    if marked:  # gold star in a dark circle, top-right
+        badge = Image.new("RGBA", base.size, (0, 0, 0, 0))
+        ImageDraw.Draw(badge).ellipse(((w_ - 42) * s, 10 * s, (w_ - 10) * s, 42 * s), fill=(10, 10, 15, 200))
+        base = Image.alpha_composite(base, badge)
+        ImageDraw.Draw(base).text(((w_ - 26) * s, 26 * s), "★", font=ImageFont.truetype(r"C:\Windows\Fonts\seguisym.ttf", 15 * s),
+                                  fill="#fbbf24", anchor="mm")
     if h and m.get("episodes"):  # progress bar along the bottom
         d = ImageDraw.Draw(base)
         frac = min(1.0, len(h["watched"]) / m["episodes"])
@@ -270,6 +301,7 @@ def banner_image(img, m, title, w=PANEL_W, h=200):
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
+        self.withdraw()  # build the whole window first so it never flashes empty
         self.title("Ani")
         self.geometry("1320x800")
         self.minsize(980, 620)
@@ -278,19 +310,27 @@ class App(tk.Tk):
         except tk.TclError:
             pass  # icon file missing: keep the default feather
         self.configure(bg=BG)
-        self._chrome()
         self.imgs, self.pils, self.cards, self.items, self.sel, self.gen, self.status = [], [], [], [], None, 0, None
         self.cols = 0
-        self.hist = load_hist()
+        self.hist = load_json(HIST_FILE)
+        self.marks = load_json(MARK_FILE)
+        self.pool = ThreadPoolExecutor(8)  # cover download + poster drawing, off the UI thread
+        self.protocol("WM_DELETE_WINDOW", self._close)
         self._style()
         self._top()
         self._body()
-        self.after(100, self._pump)
+        self._chrome()
+        self.deiconify()
+        self.after(30, self._pump)
         self.search()
+
+    def _close(self):
+        self.pool.shutdown(wait=False, cancel_futures=True)
+        self.destroy()
 
     def _chrome(self):  # dark title bar on Windows 10/11; harmless if unsupported
         try:
-            self.update()
+            self.update_idletasks()
             hwnd = ctypes.windll.user32.GetParent(self.winfo_id())
             ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(ctypes.c_int(1)), 4)
         except Exception:
@@ -313,6 +353,7 @@ class App(tk.Tk):
         tk.Label(bar, text="ani", bg=BG, fg=FG, font=("Segoe UI Semibold", 20)).pack(side="left", padx=(10, 24))
         Pill(bar, "Continue", lambda: run_ani(["-c"], console=True)).pack(side="right")
         Pill(bar, "History", self.show_history).pack(side="right", padx=10)
+        Pill(bar, "Bookmarks", self.show_bookmarks).pack(side="right")
         self.sd = SubDub(bar)
         self.sd.pack(side="right", padx=(0, 10))
         self.search_bar = SearchBar(bar, self.search)
@@ -365,13 +406,18 @@ class App(tk.Tk):
 
     def search(self):
         q = self.search_bar.get()
-        self.load(lambda: anilist(q), f"Results for “{q}”" if q else "Trending now")
+        self.load(lambda: anilist(q), f"Results for “{q}”" if q else "Trending now", None if q else trending_cache())
 
     def show_history(self):
         recent = sorted(self.hist.values(), key=lambda h: -h["ts"])
         self.load(lambda: [h["media"] for h in recent], "Your history")
 
-    def load(self, fetch, heading):
+    def show_bookmarks(self):
+        marked = sorted(self.marks.values(), key=lambda b: -b["ts"])
+        self.load(lambda: [b["media"] for b in marked], "Your bookmarks")
+
+    def load(self, fetch, heading, cache=None):
+        """fetch() -> list of media. cache = (read, write): show the cached list at once, then refresh it in the background."""
         self.gen += 1
         gen = self.gen
         self.heading.configure(text=heading)
@@ -381,19 +427,36 @@ class App(tk.Tk):
         self.canvas.yview_moveto(0)
         tk.Label(self.grid_f, text="Loading…", bg=BG, fg=DIM, font=("Segoe UI", 12)).grid(pady=40, padx=8)
 
+        def one(i, m):
+            if self.gen != gen:
+                return  # user already searched something else
+            try:
+                img = cover(m)
+                k = str(m["id"])
+                Q.put(("cover", gen, (i, m["id"], img, poster_image(img, m, self.hist.get(k), False, k in self.marks))))
+            except Exception:
+                pass  # no cover: the card keeps its empty placeholder
+
+        def show(items):
+            Q.put(("items", gen, items))
+            for i, m in enumerate(items):
+                self.pool.submit(one, i, m)
+
         def work():
+            shown = cache[0]() if cache else None
+            if shown:
+                show(shown)
             try:
                 items = fetch()
             except Exception as e:
-                Q.put(("err", gen, str(e)))
+                if not shown:
+                    Q.put(("err", gen, str(e)))
                 return
-            Q.put(("items", gen, items))
-            for i, m in enumerate(items):
-                try:
-                    Q.put(("cover", gen, (i, cover(m["coverImage"]["large"], (W, H)))))
-                except Exception:
-                    pass
-        threading.Thread(target=work, daemon=True).start()
+            if cache:
+                cache[1](items)
+            if [m["id"] for m in items] != [m["id"] for m in shown or []]:
+                show(items)  # fresh list differs from the cached one
+        self.pool.submit(work)
 
     def _pump(self):
         try:
@@ -415,7 +478,7 @@ class App(tk.Tk):
         h = self.hist.setdefault(str(m["id"]), {"media": m, "watched": [], "last": ep, "ts": 0})
         h["watched"] = sorted(set(h["watched"]) | {ep})
         h["ts"] = time.time()
-        save_hist(self.hist)
+        save_json(HIST_FILE, self.hist)
         for i, it in enumerate(self.items):  # redraw that poster's progress bar
             if it["id"] == m["id"] and i < len(self.pils) and self.pils[i]:
                 self._set_poster(i)
@@ -452,25 +515,44 @@ class App(tk.Tk):
         if self.cols:
             self._layout()
 
-    def _set_poster(self, i):
+    def _poster(self, i, hover):
         m = self.items[i]
-        h = self.hist.get(str(m["id"]))
-        n = ImageTk.PhotoImage(poster_image(self.pils[i], m, h, False))
-        o = ImageTk.PhotoImage(poster_image(self.pils[i], m, h, True))
-        self.imgs[i] = (n, o)  # keep references or tk drops the images
+        k = str(m["id"])
+        return ImageTk.PhotoImage(poster_image(self.pils[i], m, self.hist.get(k), hover, k in self.marks))
+
+    def _show_poster(self, i, n):
+        self.imgs[i] = [n, None]  # keep references or tk drops the images; hover variant is built on first hover
         self.cards[i].pic.configure(image=n, width=W, height=H)
 
+    def _set_poster(self, i):  # redraw after history/bookmark changes
+        self._show_poster(i, self._poster(i, False))
+
     def _hover(self, i, on):
-        if i < len(self.imgs) and self.imgs[i]:
-            self.cards[i].pic.configure(image=self.imgs[i][1 if on else 0])
+        if i >= len(self.imgs) or not self.imgs[i]:
+            return
+        if on and self.imgs[i][1] is None:
+            self.imgs[i][1] = self._poster(i, True)
+        self.cards[i].pic.configure(image=self.imgs[i][1 if on else 0])
 
     def _on_cover(self, data):
-        i, img = data
-        if i < len(self.pils):
+        i, mid, img, rendered = data
+        if i < len(self.items) and self.items[i]["id"] == mid:  # list may have been replaced by a fresher one meanwhile
             self.pils[i] = img
-            self._set_poster(i)
+            self._show_poster(i, ImageTk.PhotoImage(rendered))
 
     # --- detail panel ---
+    def toggle_mark(self, m):
+        k = str(m["id"])
+        if k in self.marks:
+            del self.marks[k]
+        else:
+            self.marks[k] = {"media": m, "ts": time.time()}
+        save_json(MARK_FILE, self.marks)
+        for i, it in enumerate(self.items):  # update the star on that poster
+            if it["id"] == m["id"] and i < len(self.pils) and self.pils[i]:
+                self._set_poster(i)
+        self.select(m)
+
     def select(self, m):
         self.sel = m["id"]
         h = self.hist.get(str(m["id"]))
@@ -528,10 +610,14 @@ class App(tk.Tk):
             self.status.configure(text="Starting…", fg=DIM)
             hh = self.hist.setdefault(str(m["id"]), {"media": m, "watched": [], "last": n, "ts": 0})
             hh["last"], hh["ts"] = n, time.time()  # remember where you are even if you stop early
-            save_hist(self.hist)
+            save_json(HIST_FILE, self.hist)
             run_ani([*args(), "--exit-after-play"], done=(m, n))
 
-        Pill(self.side, "▶  Play", play, w=PANEL_W - 44, h=50, style="accent", bg=SURF).pack(pady=(0, 8), **pad)
+        top = tk.Frame(self.side, bg=SURF)
+        top.pack(fill="x", pady=(0, 8), **pad)
+        Pill(top, "▶  Play", play, w=PANEL_W - 44 - 60, h=50, style="accent", bg=SURF).pack(side="left")
+        Pill(top, "★" if str(m["id"]) in self.marks else "☆", lambda: self.toggle_mark(m), w=50, h=50, style="solid",
+             bg=SURF).pack(side="right")
         Pill(self.side, "Download", lambda: run_ani(["-d", *args()], console=True), w=PANEL_W - 44, h=44, style="ghost",
              bg=SURF).pack(**pad)
         self.status = tk.Label(self.side, text="", bg=SURF, fg=DIM, wraplength=PANEL_W - 44, justify="left", font=("Segoe UI", 9))
