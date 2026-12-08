@@ -24,7 +24,7 @@ It then starts the app and adds an **Ani** shortcut to your desktop and Start me
 - **Bookmarks:** press the star next to Play to save a show; the **Bookmarks** button in the top bar lists them. Bookmarked posters carry a gold star.
 - **Download** saves an episode with ani-cli. **Continue** opens ani-cli's own "continue watching" menu.
 
-Your history and bookmarks are stored next to the app in `%LOCALAPPDATA%ni-gui` (`ani_gui_history.json`, `ani_gui_bookmarks.json`).
+Your history and bookmarks are stored next to the app in `%LOCALAPPDATA%\ani-gui` (`ani_gui_history.json`, `ani_gui_bookmarks.json`).
 Covers and the last trending list are cached in its `cache` folder, so the app opens fast after the first start.
 
 ## Notes
