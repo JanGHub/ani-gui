@@ -1,5 +1,6 @@
 """ani_gui: desktop window for ani-cli. Search/trending via AniList, play/download/continue via ani-cli + mpv.
-Remembers last episode + watched episodes in ani_gui_history.json.
+Click a poster to open its page with every episode as a tile. Remembers last episode + watched episodes
+in ani_gui_history.json.
 Run: python ani_gui.py   (needs ani-cli, Git for Windows, Pillow)"""
 import ctypes, io, json, os, queue, re, shutil, subprocess, tempfile, textwrap, threading, time, tkinter as tk, urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -11,7 +12,7 @@ from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageTk
 BG, SURF, SURF2, LINE = "#0d0d12", "#16161f", "#202030", "#2c2c40"
 FG, DIM, ACC, ACC2, BAD = "#f1f1f7", "#9494ab", "#8b5cf6", "#ec4899", "#ff6b81"
 W, H, GAP = 170, 245, 16                      # poster size, spacing between cards
-PANEL_W = 362
+TILE = 56                                     # episode tile size
 
 # --- ani-cli plumbing ---
 ANI = shutil.which("ani-cli.cmd") or shutil.which("ani-cli")
@@ -63,6 +64,24 @@ def ranges(nums):  # [1,2,3,5] -> "1-3, 5"
         else:
             out.append([n, n])
     return ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in out)
+
+
+def resume_ep(m, h):
+    """The episode to open a show's page on: next unwatched one, or 1 if never started."""
+    eps = m["episodes"] or 9999
+    if not h:
+        return 1
+    return min(h["last"] + 1 if h["last"] in h["watched"] else h["last"], eps)
+
+
+def episode_count(m, h):
+    """How many episode tiles to show. AniList sometimes doesn't know the total for an airing show (episodes=None);
+    shortcut: default to a generous round number that grows with how far the user already got, and never shrinks
+    below what AniList does report. Upgrade: ask ani-cli for the real released count if this proves too small."""
+    if m["episodes"]:
+        return m["episodes"]
+    last = h["last"] if h else 0
+    return max(24, (last + 4 + 11) // 12 * 12)
 
 
 def anilist(q):
@@ -117,13 +136,16 @@ def resolve(title, ep, dub):
     return [l.rstrip("\r") for l in tail.splitlines() if l.strip()]
 
 
-
 # --- drawing helpers (everything is rendered with Pillow at 3x and scaled down, so edges are smooth) ---
 def font(px, bold=False):
     try:
         return ImageFont.truetype(r"C:\Windows\Fonts\seguisb.ttf" if bold else r"C:\Windows\Fonts\segoeui.ttf", px)
     except OSError:
         return ImageFont.load_default()
+
+
+def symbol(px):
+    return ImageFont.truetype(r"C:\Windows\Fonts\seguisym.ttf", px)
 
 
 def blob(w, h, r, fill=None, grad=None, outline=None, ow=2, bg=BG):
@@ -161,13 +183,17 @@ def pill_image(text, w, h, style, hover, bg):
     else:  # solid
         img = blob(w, h, h // 2, fill=LINE if hover else SURF2, bg=bg)
     if text in ("★", "☆"):  # bookmark toggle: the UI font has no star glyph, so use the symbol font
-        ImageDraw.Draw(img).text((w / 2, h / 2), text, font=ImageFont.truetype(r"C:\Windows\Fonts\seguisym.ttf", 24),
-                                 fill="#fbbf24" if text == "★" else DIM, anchor="mm")
-    elif text.startswith("▶"):  # the UI font has no play glyph, so draw the triangle
+        ImageDraw.Draw(img).text((w / 2, h / 2), text, font=symbol(24), fill="#fbbf24" if text == "★" else DIM, anchor="mm")
+    elif text.startswith("▶") or text.startswith("←"):  # the UI font has no play/arrow glyph, so draw it
         label, f = text[1:].strip(), font(15, True)
-        x0 = (w - (12 + 10 + f.getlength(label))) / 2
-        ImageDraw.Draw(img).polygon([(x0, h / 2 - 7), (x0, h / 2 + 7), (x0 + 12, h / 2)], fill=FG)
-        text_on(img, (x0 + 22, h // 2 - 1), label, f, FG, "lm")
+        tw = f.getlength(label)
+        x0 = (w - (12 + 10 + tw)) / 2 if text[0] == "▶" else 18
+        if text[0] == "▶":
+            ImageDraw.Draw(img).polygon([(x0, h / 2 - 7), (x0, h / 2 + 7), (x0 + 12, h / 2)], fill=FG)
+            text_on(img, (x0 + 22, h // 2 - 1), label, f, FG, "lm")
+        else:
+            ImageDraw.Draw(img).line([(x0 + 10, h / 2 - 7), (x0, h / 2), (x0 + 10, h / 2 + 7)], fill=FG, width=2, joint="curve")
+            text_on(img, (x0 + 20, h // 2 - 1), label, f, FG, "lm")
     else:
         text_on(img, (w // 2, h // 2 - 1), text, font(15, True), FG, "mm")
     return img
@@ -251,14 +277,13 @@ def poster_image(img, m, h, hover, marked=False):
         ImageDraw.Draw(badge).rounded_rectangle((10 * s, 10 * s, 62 * s, 32 * s), 11 * s, fill=(10, 10, 15, 200))
         base = Image.alpha_composite(base, badge)
         d = ImageDraw.Draw(base)
-        d.text((22 * s, 21 * s), "★", font=ImageFont.truetype(r"C:\Windows\Fonts\seguisym.ttf", 13 * s), fill="#fbbf24", anchor="lm")
+        d.text((22 * s, 21 * s), "★", font=symbol(13 * s), fill="#fbbf24", anchor="lm")
         d.text((34 * s, 21 * s), str(m["averageScore"]), font=font(13 * s, True), fill=FG, anchor="lm")
     if marked:  # gold star in a dark circle, top-right
         badge = Image.new("RGBA", base.size, (0, 0, 0, 0))
         ImageDraw.Draw(badge).ellipse(((w_ - 42) * s, 10 * s, (w_ - 10) * s, 42 * s), fill=(10, 10, 15, 200))
         base = Image.alpha_composite(base, badge)
-        ImageDraw.Draw(base).text(((w_ - 26) * s, 26 * s), "★", font=ImageFont.truetype(r"C:\Windows\Fonts\seguisym.ttf", 15 * s),
-                                  fill="#fbbf24", anchor="mm")
+        ImageDraw.Draw(base).text(((w_ - 26) * s, 26 * s), "★", font=symbol(15 * s), fill="#fbbf24", anchor="mm")
     if h and m.get("episodes"):  # progress bar along the bottom
         d = ImageDraw.Draw(base)
         frac = min(1.0, len(h["watched"]) / m["episodes"])
@@ -277,39 +302,116 @@ def poster_image(img, m, h, hover, marked=False):
     return out.resize((w_, h_), Image.LANCZOS)
 
 
-def banner_image(img, m, title, w=PANEL_W, h=200):
-    """Blurred backdrop, sharp poster and title/chips drawn on top, fading into the panel color."""
-    bg = img.resize((w, int(img.height * w / img.width)), Image.LANCZOS)
+def hero_image(img, m, title, w):
+    """Wide hero for a show's page: blurred backdrop, big sharp poster, title and info chips."""
+    pw, ph = 196, 284
+    h = ph + 64
+    bg = img.resize((w, max(h, round(img.height * w / img.width))), Image.LANCZOS)
     top = (bg.height - h) // 2
-    bg = ImageEnhance.Brightness(bg.crop((0, top, w, top + h)).filter(ImageFilter.GaussianBlur(12))).enhance(0.55)
-    fade = Image.linear_gradient("L").resize((w, h)).point(lambda v: 0 if v < 130 else (v - 130) * 255 // 125)
+    bg = ImageEnhance.Brightness(bg.crop((0, top, w, top + h)).filter(ImageFilter.GaussianBlur(18))).enhance(0.4)
+    fade = Image.linear_gradient("L").resize((w, h)).point(lambda v: 0 if v < 100 else (v - 100) * 255 // 155)
     bg = Image.composite(Image.new("RGB", (w, h), SURF), bg, fade)
-    pw, ph = 108, 156
+    mask = Image.new("L", (w * 3, h * 3), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, w * 3 - 1, h * 3 - 1), 26 * 3, fill=255)
+    bg = Image.composite(bg, Image.new("RGB", (w, h), BG), mask.resize((w, h), Image.LANCZOS))
+
+    px, py = 32, (h - ph) // 2
     pm = Image.new("L", (pw * 3, ph * 3), 0)
-    ImageDraw.Draw(pm).rounded_rectangle((0, 0, pw * 3 - 1, ph * 3 - 1), 42, fill=255)
-    bg.paste(img.resize((pw, ph), Image.LANCZOS), (20, 22), pm.resize((pw, ph), Image.LANCZOS))
-    f = font(20, True)
+    ImageDraw.Draw(pm).rounded_rectangle((0, 0, pw * 3 - 1, ph * 3 - 1), 54, fill=255)
+    bg.paste(img.resize((pw, ph), Image.LANCZOS), (px, py), pm.resize((pw, ph), Image.LANCZOS))
+
+    tx = px + pw + 36
+    f = font(27, True)
     lines, cur = [], ""
     for word in title.split():  # greedy wrap into the space right of the poster
-        if cur and f.getlength(cur + " " + word) > w - 150 - 16:
+        if cur and f.getlength(cur + " " + word) > w - tx - 32:
             lines.append(cur)
             cur = word
         else:
             cur = (cur + " " + word).strip()
     lines.append(cur)
-    for n, l in enumerate(lines[:4]):
-        text_on(bg, (144, 26 + n * 27), l, f, FG)
-    chips = [("★", str(m["averageScore"]))] if m.get("averageScore") else []
-    chips.append(("", f"{m['episodes']} eps" if m.get("episodes") else "? eps"))
-    x, cf, sf = 144, font(13, True), ImageFont.truetype(r"C:\Windows\Fonts\seguisym.ttf", 13)
+    ty = py + 4
+    for l in lines[:3]:
+        text_on(bg, (tx, ty), l, f, FG)
+        ty += 35
+
+    chips = ([("★", str(m["averageScore"]))] if m.get("averageScore") else []) + \
+            [("", f"{m['episodes']} episodes" if m.get("episodes") else "Ongoing")]
+    cx, cy, cf, sf = tx, ty + 8, font(14, True), symbol(14)
     for star, label in chips:
-        cw = int(cf.getlength(label)) + (36 if star else 22)
-        bg.paste(blob(cw, 26, 13, fill=SURF2, bg=SURF), (x, 22 + 156 - 26))
+        cw = int(cf.getlength(label)) + (40 if star else 26)
+        bg.paste(blob(cw, 30, 15, fill=SURF2, bg=SURF), (cx, cy))
         if star:
-            text_on(bg, (x + 11, 22 + 156 - 14), star, sf, "#fbbf24", "lm")
-        text_on(bg, (x + (25 if star else 11), 22 + 156 - 14), label, cf, FG, "lm")
-        x += cw + 8
+            text_on(bg, (cx + 14, cy + 15), star, sf, "#fbbf24", "lm")
+        text_on(bg, (cx + (28 if star else 14), cy + 15), label, cf, FG, "lm")
+        cx += cw + 10
     return bg
+
+
+def progress_image(w, h, frac):
+    img = blob(w, h, h // 2, fill=SURF2, bg=SURF)
+    if frac > 0:
+        img.paste(blob(max(h, int(w * frac)), h, h // 2, grad=(ACC, ACC2), bg=SURF2), (0, 0))
+    return img
+
+
+def tile_image(kind, hover):
+    """kind: 'watched' (gradient fill), 'next' (accent ring, up next), 'plain' (not yet watched)."""
+    if kind == "watched":
+        return blob(TILE, TILE, 14, grad=("#a07bff", "#f472b6") if hover else (ACC, ACC2))
+    if kind == "next":
+        return blob(TILE, TILE, 14, fill=LINE if hover else SURF2, outline=ACC, ow=2)
+    return blob(TILE, TILE, 14, fill=LINE if hover else SURF2)
+
+
+class FlowCanvas(tk.Frame):
+    """Scrollable area with an optional free-form header (packed) followed by same-size tiles reflowed into a grid
+    as the window resizes. Used for both the poster grid and an episode-tile grid."""
+    def __init__(self, parent, tile_w, gap=GAP):
+        super().__init__(parent, bg=BG)
+        self.tile_w, self.gap, self.cols, self.n = tile_w, gap, 0, 0
+        self.canvas = tk.Canvas(self, bg=BG, highlightthickness=0)
+        sb = ttk.Scrollbar(self, style="Slim.Vertical.TScrollbar", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.canvas.pack(side="left", fill="both", expand=True)
+        inner = tk.Frame(self.canvas, bg=BG)
+        self.header = tk.Frame(inner, bg=BG)
+        self.header.pack(fill="x")
+        self.tiles = tk.Frame(inner, bg=BG)
+        self.tiles.pack(fill="x")
+        self.win = self.canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        self.canvas.bind("<Configure>", self._resized)
+        self.canvas.bind("<Enter>", lambda e: self.canvas.bind_all("<MouseWheel>", self._wheel))
+        self.canvas.bind("<Leave>", lambda e: self.canvas.unbind_all("<MouseWheel>"))
+
+    def _wheel(self, e):
+        self.canvas.yview_scroll(-e.delta // 120 * 2, "units")
+
+    def _resized(self, e):
+        self.canvas.itemconfigure(self.win, width=e.width)
+        cols = max(1, e.width // (self.tile_w + self.gap))
+        if cols != self.cols:
+            self.cols = cols
+            self._layout()
+
+    def set_tiles(self, frames):
+        keep = set(frames)
+        for w in self.tiles.winfo_children():  # drop stale widgets from a previous call, but not the new ones
+            if w not in keep:
+                w.destroy()
+        self.n = len(frames)
+        self.canvas.yview_moveto(0)
+        for i, f in enumerate(frames):
+            f.grid(row=0, column=0)  # placed for real in _layout once self.cols is known
+        self._frames = frames
+        if self.cols:
+            self._layout()
+
+    def _layout(self):
+        for i, f in enumerate(getattr(self, "_frames", [])):
+            f.grid(row=i // self.cols, column=i % self.cols, padx=self.gap // 2, pady=self.gap // 2, sticky="n")
 
 
 class App(tk.Tk):
@@ -324,13 +426,12 @@ class App(tk.Tk):
         except tk.TclError:
             pass  # icon file missing: keep the default feather
         self.configure(bg=BG)
-        self.imgs, self.pils, self.cards, self.items, self.sel, self.gen, self.status = [], [], [], [], None, 0, None
-        self.cols = 0
+        self.imgs, self.pils, self.cards, self.items, self.gen, self.status = [], [], [], [], 0, None
         self.hist = load_json(HIST_FILE)
         self.marks = load_json(MARK_FILE)
         self.pool = ThreadPoolExecutor(8)  # cover download + poster drawing, off the UI thread
         self.rpool = ThreadPoolExecutor(2)  # stream lookups (heavy: many small processes), kept apart from the covers
-        self.ready, self.pending, self.cur, self._pf = {}, {}, None, None  # looked-up streams, running lookups, open panel, timer
+        self.ready, self.pending, self.cur, self._pf = {}, {}, None, None  # looked-up streams, running lookups, open show+ep, timer
         self.protocol("WM_DELETE_WINDOW", self._close)
         self._style()
         self._top()
@@ -380,47 +481,15 @@ class App(tk.Tk):
     def _body(self):
         main = tk.Frame(self, bg=BG)
         main.pack(fill="both", expand=True, padx=24, pady=(8, 20))
-        self.side = tk.Frame(main, bg=SURF, width=PANEL_W)
-        self.side.pack(side="right", fill="y", padx=(20, 0))
-        self.side.pack_propagate(False)
-        left = tk.Frame(main, bg=BG)
-        left.pack(side="left", fill="both", expand=True)
-        self.heading = tk.Label(left, text="", bg=BG, fg=FG, font=("Segoe UI Semibold", 17), anchor="w")
+        self.browse = tk.Frame(main, bg=BG)
+        self.heading = tk.Label(self.browse, text="", bg=BG, fg=FG, font=("Segoe UI Semibold", 17), anchor="w")
         self.heading.pack(fill="x", pady=(0, 6))
-        wrap = tk.Frame(left, bg=BG)
-        wrap.pack(fill="both", expand=True)
-        self.canvas = tk.Canvas(wrap, bg=BG, highlightthickness=0)
-        sb = ttk.Scrollbar(wrap, style="Slim.Vertical.TScrollbar", command=self.canvas.yview)
-        self.canvas.configure(yscrollcommand=sb.set)
-        sb.pack(side="right", fill="y")
-        self.canvas.pack(side="left", fill="both", expand=True)
-        self.grid_f = tk.Frame(self.canvas, bg=BG)
-        self.win = self.canvas.create_window((0, 0), window=self.grid_f, anchor="nw")
-        self.grid_f.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
-        self.canvas.bind("<Configure>", self._resized)
-        self.bind_all("<MouseWheel>", lambda e: self.canvas.yview_scroll(-e.delta // 120 * 2, "units"))
-        self._empty_panel()
+        self.grid_fc = FlowCanvas(self.browse, tile_w=W)
+        self.grid_fc.pack(fill="both", expand=True)
+        self.browse.pack(fill="both", expand=True)
+        self.detail_host = tk.Frame(main, bg=BG)  # the show page is rebuilt fresh into here each time
 
-    def _empty_panel(self):
-        for w in self.side.winfo_children():
-            w.destroy()
-        self.status = None
-        tk.Label(self.side, text="Pick a title", bg=SURF, fg=FG, font=("Segoe UI Semibold", 15)).pack(pady=(220, 4))
-        tk.Label(self.side, text="Details, episodes and your\nwatch progress show up here.", bg=SURF, fg=DIM,
-                 font=("Segoe UI", 10), justify="center").pack()
-
-    # --- grid ---
-    def _resized(self, e):
-        self.canvas.itemconfigure(self.win, width=e.width)
-        cols = max(1, e.width // (W + GAP))
-        if cols != self.cols:
-            self.cols = cols
-            self._layout()
-
-    def _layout(self):
-        for i, f in enumerate(self.cards):
-            f.grid(row=i // self.cols, column=i % self.cols, padx=GAP // 2, pady=GAP // 2, sticky="n")
-
+    # --- browse grid ---
     def search(self):
         q = self.search_bar.get()
         self.load(lambda: anilist(q), f"Results for “{q}”" if q else "Trending now", None if q else trending_cache())
@@ -435,14 +504,13 @@ class App(tk.Tk):
 
     def load(self, fetch, heading, cache=None):
         """fetch() -> list of media. cache = (read, write): show the cached list at once, then refresh it in the background."""
+        self._show_browse()
         self.gen += 1
         gen = self.gen
         self.heading.configure(text=heading)
-        for w in self.grid_f.winfo_children():
-            w.destroy()
         self.imgs, self.pils, self.cards, self.items = [], [], [], []
-        self.canvas.yview_moveto(0)
-        tk.Label(self.grid_f, text="Loading…", bg=BG, fg=DIM, font=("Segoe UI", 12)).grid(pady=40, padx=8)
+        self.grid_fc.set_tiles([])
+        tk.Label(self.grid_fc.tiles, text="Loading…", bg=BG, fg=DIM, font=("Segoe UI", 12)).grid(pady=40, padx=8)
 
         def one(i, m):
             if self.gen != gen:
@@ -491,19 +559,14 @@ class App(tk.Tk):
         if not m["episodes"] or ep <= m["episodes"]:
             self._prefetch(m, ep)
 
-    def _schedule_prefetch(self):  # debounce: only look up once the user stops clicking around
+    def _schedule_prefetch(self):  # debounce: only look up once the user stops hovering around
         if self._pf:
             self.after_cancel(self._pf)
-        self._pf = self.after(700, self._do_prefetch)
+        self._pf = self.after(400, self._do_prefetch)
 
     def _do_prefetch(self):
-        if not self.cur:
-            return
-        m, epv = self.cur
-        try:
-            self._prefetch(m, int(epv.get()))
-        except ValueError:
-            pass
+        if self.cur:
+            self._prefetch(*self.cur)
 
     def _prefetch(self, m, ep):
         key = (m["id"], ep, self.sd.dub)
@@ -567,19 +630,23 @@ class App(tk.Tk):
         threading.Thread(target=work, daemon=True).start()
 
     def _start_play(self, m, n):
-        self.status.configure(text="Starting…", fg=DIM)
+        self.cur = (m, n)
+        if self.status:
+            self.status.configure(text="Starting…", fg=DIM)
         hh = self.hist.setdefault(str(m["id"]), {"media": m, "watched": [], "last": n, "ts": 0})
         hh["last"], hh["ts"] = n, time.time()  # remember where you are even if you stop early
         save_json(HIST_FILE, self.hist)
         self.play_ep(m, n)
+        if self.open_show and self.open_show["id"] == m["id"]:
+            self._refresh_tiles()
 
     def continue_watching(self):
         if not self.hist:
             run_ani(["-c"])  # nothing watched in this window yet: ani-cli's own menu
             return
         m = max(self.hist.values(), key=lambda h: h["ts"])["media"]
-        self.select(m)  # opens the panel on the next episode to watch
-        self._start_play(m, int(self.cur[1].get()))
+        self.open_detail(m)
+        self._start_play(m, resume_ep(m, self.hist.get(str(m["id"]))))
 
     def _on_status(self, msg):
         if self.status:
@@ -594,22 +661,23 @@ class App(tk.Tk):
         for i, it in enumerate(self.items):  # redraw that poster's progress bar
             if it["id"] == m["id"] and i < len(self.pils) and self.pils[i]:
                 self._set_poster(i)
-        if self.sel == m["id"]:
-            self.select(m)  # refresh the panel so the watched list and default episode update
+        if self.open_show and self.open_show["id"] == m["id"]:
+            self._refresh_tiles()
 
     def _on_err(self, msg):
-        for w in self.grid_f.winfo_children():
+        for w in self.grid_fc.tiles.winfo_children():
             w.destroy()
-        tk.Label(self.grid_f, text="Couldn't load: " + msg, bg=BG, fg=BAD, font=("Segoe UI", 11)).grid(pady=40, padx=8)
+        tk.Label(self.grid_fc.tiles, text="Couldn't load: " + msg, bg=BG, fg=BAD, font=("Segoe UI", 11)).grid(pady=40, padx=8)
 
     def _on_items(self, items):
-        for w in self.grid_f.winfo_children():
-            w.destroy()
-        self.items, self.cards, self.pils, self.imgs = items, [], [None] * len(items), [None] * len(items)
+        self.items, self.pils, self.imgs = items, [None] * len(items), [None] * len(items)
+        self.cards = []
         if not items:
-            tk.Label(self.grid_f, text="Nothing here yet", bg=BG, fg=DIM, font=("Segoe UI", 12)).grid(pady=40, padx=8)
+            self.grid_fc.set_tiles([tk.Label(self.grid_fc.tiles, text="Nothing here yet", bg=BG, fg=DIM, font=("Segoe UI", 12))])
+            return
+        frames = []
         for i, m in enumerate(items):
-            f = tk.Frame(self.grid_f, bg=BG, cursor="hand2")
+            f = tk.Frame(self.grid_fc.tiles, bg=BG, cursor="hand2")
             pic = tk.Label(f, bg=BG, bd=0, width=W // 7, height=H // 15)
             pic.pack()
             h = self.hist.get(str(m["id"]))
@@ -619,13 +687,13 @@ class App(tk.Tk):
             sub = f"Ep {h['last']}  ·  {len(h['watched'])} watched" if h else (f"{m['episodes']} episodes" if m["episodes"] else "Ongoing")
             tk.Label(f, text=sub, bg=BG, fg=ACC2 if h else DIM, anchor="w", font=("Segoe UI", 9)).pack(fill="x")
             f.pic = pic
+            frames.append(f)
             self.cards.append(f)
             for w in (f, *f.winfo_children()):
-                w.bind("<Button-1>", lambda e, m=m: self.select(m))
+                w.bind("<Button-1>", lambda e, m=m: self.open_detail(m))
                 w.bind("<Enter>", lambda e, i=i: self._hover(i, True))
                 w.bind("<Leave>", lambda e, i=i: self._hover(i, False))
-        if self.cols:
-            self._layout()
+        self.grid_fc.set_tiles(frames)
 
     def _poster(self, i, hover):
         m = self.items[i]
@@ -652,7 +720,9 @@ class App(tk.Tk):
             self.pils[i] = img
             self._show_poster(i, ImageTk.PhotoImage(rendered))
 
-    # --- detail panel ---
+    # --- show page ---
+    open_show = None  # the media dict currently open, or None while browsing
+
     def toggle_mark(self, m):
         k = str(m["id"])
         if k in self.marks:
@@ -660,86 +730,96 @@ class App(tk.Tk):
         else:
             self.marks[k] = {"media": m, "ts": time.time()}
         save_json(MARK_FILE, self.marks)
-        for i, it in enumerate(self.items):  # update the star on that poster
+        for i, it in enumerate(self.items):  # update the star on that poster if it's visible
             if it["id"] == m["id"] and i < len(self.pils) and self.pils[i]:
                 self._set_poster(i)
-        self.select(m)
+        self.open_detail(m)  # refresh the star on the show page itself
 
-    def select(self, m):
-        self.sel = m["id"]
+    def open_detail(self, m):
+        self.open_show = m
         h = self.hist.get(str(m["id"]))
-        for w in self.side.winfo_children():
+        self.cur = (m, resume_ep(m, h))
+        self._schedule_prefetch()  # start looking the resume episode up while the page renders
+
+        self.browse.pack_forget()
+        for w in self.detail_host.winfo_children():
             w.destroy()
+        fc = FlowCanvas(self.detail_host, tile_w=TILE, gap=10)
+        fc.pack(fill="both", expand=True)
+        self.detail_host.pack(fill="both", expand=True)
+        self._build_header(fc.header, m, h)
+        self.update_idletasks()
+        self._build_tiles(fc, m, h)
+
+    def _build_header(self, parent, m, h):
         title = m["title"]["english"] or m["title"]["romaji"]
-        eps = m["episodes"] or 0
+        Pill(parent, "←  Back", self._show_browse, style="ghost").pack(anchor="w", pady=(0, 14))
+
+        self.update_idletasks()
+        w = max(760, parent.winfo_width() or self.winfo_width() - 48)
         idx = next((i for i, it in enumerate(self.items) if it["id"] == m["id"]), None)
-        pad = {"padx": 22}
-        if idx is not None and idx < len(self.pils) and self.pils[idx]:
-            self.banner = ImageTk.PhotoImage(banner_image(self.pils[idx], m, title))
-            tk.Label(self.side, image=self.banner, bg=SURF, bd=0).pack()
-        else:  # cover not loaded yet
-            tk.Label(self.side, text=title, bg=SURF, fg=FG, wraplength=PANEL_W - 44, justify="left",
-                     font=("Segoe UI Semibold", 16)).pack(anchor="w", pady=(24, 8), **pad)
+        pil = self.pils[idx] if idx is not None and idx < len(self.pils) and self.pils[idx] else cover(m)
+        self.hero = ImageTk.PhotoImage(hero_image(pil, m, title, w))
+        tk.Label(parent, image=self.hero, bg=BG, bd=0).pack(fill="x")
+
+        row = tk.Frame(parent, bg=BG)
+        row.pack(fill="x", pady=(16, 4))
+        Pill(row, f"▶  Play episode {self.cur[1]}", lambda: self._start_play(m, self.cur[1]), h=48, style="accent").pack(side="left")
+        Pill(row, "★" if str(m["id"]) in self.marks else "☆", lambda: self.toggle_mark(m), w=48, h=48, style="solid").pack(side="left", padx=10)
+        Pill(row, "Download", lambda: run_ani_download(self, m), h=48, style="ghost").pack(side="left")
+
+        if h and h["watched"]:
+            frac = min(1.0, len(h["watched"]) / m["episodes"]) if m["episodes"] else 0
+            self.prog = ImageTk.PhotoImage(progress_image(min(w, 520), 8, frac))
+            tk.Label(parent, text=f"Watched {ranges(h['watched'])}   ·   last: ep {h['last']}", bg=BG, fg=FG,
+                     font=("Segoe UI Semibold", 10)).pack(anchor="w", pady=(14, 6))
+            tk.Label(parent, image=self.prog, bg=BG, bd=0).pack(anchor="w")
+
         desc = re.sub(r"<[^>]+>|\s+", " ", m["description"] or "").strip()
-        tk.Label(self.side, text=textwrap.shorten(desc, 330, placeholder="…") or "No synopsis available.", bg=SURF, fg=DIM,
-                 wraplength=PANEL_W - 44, justify="left", font=("Segoe UI", 10)).pack(anchor="w", pady=(4, 12), **pad)
+        tk.Label(parent, text=textwrap.shorten(desc, 480, placeholder="…") or "No synopsis available.", bg=BG, fg=DIM,
+                 wraplength=min(w, 900), justify="left", font=("Segoe UI", 10)).pack(anchor="w", pady=(14, 18))
+        self.status = tk.Label(parent, text="", bg=BG, fg=DIM, wraplength=min(w, 900), justify="left", font=("Segoe UI", 9))
+        self.status.pack(anchor="w", pady=(0, 10))
+        tk.Label(parent, text="EPISODES", bg=BG, fg=DIM, font=("Segoe UI Semibold", 10)).pack(anchor="w", pady=(4, 10))
 
-        start = 1
-        if h:  # watch progress
-            self.prog = ImageTk.PhotoImage(self._progress(PANEL_W - 44, 8, min(1.0, len(h["watched"]) / eps) if eps else 0))
-            tk.Label(self.side, text=f"Watched {ranges(h['watched']) or 'nothing yet'}   ·   last: ep {h['last']}", bg=SURF,
-                     fg=FG, wraplength=PANEL_W - 44, justify="left", font=("Segoe UI Semibold", 10)).pack(anchor="w", **pad)
-            tk.Label(self.side, image=self.prog, bg=SURF, bd=0).pack(anchor="w", pady=(6, 12), **pad)
-            start = min(h["last"] + 1 if h["last"] in h["watched"] else h["last"], eps or 9999)  # resume
+    def _build_tiles(self, fc, m, h):
+        watched = set(h["watched"]) if h else set()
+        next_ep = self.cur[1]
+        bgs = {k: [ImageTk.PhotoImage(tile_image(k, False)), ImageTk.PhotoImage(tile_image(k, True))] for k in
+               ("watched", "next", "plain")}
+        self._tile_bgs = bgs  # keep references alive
 
-        tk.Label(self.side, text="EPISODE", bg=SURF, fg=DIM, font=("Segoe UI Semibold", 9)).pack(anchor="w", **pad)
-        row = tk.Frame(self.side, bg=SURF)
-        row.pack(fill="x", pady=(6, 14), **pad)
-        epv = tk.StringVar(value=str(start))
-        self.cur = (m, epv)
-        epv.trace_add("write", lambda *_: self._schedule_prefetch())
+        frames = []
+        for n in range(1, episode_count(m, h) + 1):
+            kind = "watched" if n in watched else ("next" if n == next_ep else "plain")
+            fg = FG if kind == "watched" else (FG if kind == "next" else DIM)
+            lbl = tk.Label(fc.tiles, image=bgs[kind][0], text=str(n), compound="center", fg=fg, bg=BG, bd=0,
+                          font=("Segoe UI Semibold", 11), cursor="hand2")
+            lbl.kind = kind
+            lbl.bind("<Button-1>", lambda e, n=n: self._start_play(m, n))
+            lbl.bind("<Enter>", lambda e, lbl=lbl: (lbl.configure(image=bgs[lbl.kind][1]), self._hover_ep(m, n)))
+            lbl.bind("<Leave>", lambda e, lbl=lbl: lbl.configure(image=bgs[lbl.kind][0]))
+            frames.append(lbl)
+        fc.set_tiles(frames)
 
-        def step(d):
-            try:
-                n = int(epv.get())
-            except ValueError:
-                n = start
-            epv.set(str(max(1, min(eps or 9999, n + d))))
-        Pill(row, "−", lambda: step(-1), w=44, h=44, style="solid", bg=SURF).pack(side="left")
-        tk.Entry(row, textvariable=epv, justify="center", bg=SURF2, fg=FG, insertbackground=FG, relief="flat", bd=0,
-                 highlightthickness=0, font=("Segoe UI Semibold", 16), width=6).pack(side="left", padx=10, ipady=8)
-        Pill(row, "+", lambda: step(1), w=44, h=44, style="solid", bg=SURF).pack(side="left")
-        if eps:
-            tk.Label(row, text=f"of {eps}", bg=SURF, fg=DIM, font=("Segoe UI", 10)).pack(side="left", padx=10)
+    def _hover_ep(self, m, n):
+        self.cur = (m, n)
+        self._schedule_prefetch()
 
-        def args():
-            return ["-S", "1", "-e", epv.get(), *(["--dub"] if self.sd.dub else []), m["title"]["romaji"]]
+    def _refresh_tiles(self):  # history changed while the show page is open: just reopen it
+        if self.open_show:
+            self.open_detail(self.open_show)
 
-        def play():
-            try:
-                n = int(epv.get())
-            except ValueError:
-                self.status.configure(text="Enter an episode number.", fg=BAD)
-                return
-            self._start_play(m, n)
+    def _show_browse(self):
+        self.open_show = None
+        for w in self.detail_host.winfo_children():
+            w.destroy()
+        self.detail_host.pack_forget()
+        self.browse.pack(fill="both", expand=True)
 
-        top = tk.Frame(self.side, bg=SURF)
-        top.pack(fill="x", pady=(0, 8), **pad)
-        Pill(top, "▶  Play", play, w=PANEL_W - 44 - 60, h=50, style="accent", bg=SURF).pack(side="left")
-        Pill(top, "★" if str(m["id"]) in self.marks else "☆", lambda: self.toggle_mark(m), w=50, h=50, style="solid",
-             bg=SURF).pack(side="right")
-        Pill(self.side, "Download", lambda: run_ani(["-d", *args()]), w=PANEL_W - 44, h=44, style="ghost",
-             bg=SURF).pack(**pad)
-        self.status = tk.Label(self.side, text="", bg=SURF, fg=DIM, wraplength=PANEL_W - 44, justify="left", font=("Segoe UI", 9))
-        self.status.pack(anchor="w", pady=12, **pad)
-        self._schedule_prefetch()  # start looking the stream up while the user reads
 
-    @staticmethod
-    def _progress(w, h, frac):
-        img = blob(w, h, h // 2, fill=SURF2, bg=SURF)
-        if frac > 0:
-            img.paste(blob(max(h, int(w * frac)), h, h // 2, grad=(ACC, ACC2), bg=SURF2), (0, 0))
-        return img
+def run_ani_download(app, m):
+    run_ani(["-d", "-S", "1", "-e", str(app.cur[1]), *(["--dub"] if app.sd.dub else []), m["title"]["romaji"]])
 
 
 if __name__ == "__main__":
